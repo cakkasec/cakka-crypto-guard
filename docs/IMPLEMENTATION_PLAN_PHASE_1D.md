@@ -81,24 +81,21 @@
 - `organisation_inventory_complete`: **always `false`** (successful processing of supplied records never implies organisation-wide completeness)
 - `security_conclusion`: `"not_assessed_no_findings_does_not_imply_security_or_compliance"`
 
-### 2.5 Privacy-Preserving Export (`local` vs `shareable`)
+### 2.5 Privacy-Preserving Export (`local` vs Allowlisted `shareable`)
 - **`local` (default):** Deep copy retaining permitted metadata locally.
-- **`shareable`:** Deep copy (original inventory untouched) using **random, export-specific pseudonyms** generated with `secrets.token_hex(16)`:
-  - Removes `host`, `connected_address`, `raw_banner`, and full `fingerprint_sha256` (replaced with `null` and `redacted: true`).
-  - Replaces identifying `source_id`, `asset_id` (certificates), `observation_id`, `finding_id`, and `relationship_id` with fresh random export-local IDs and rewrites **every** graph reference consistently.
-  - Scrubs structured and free-text fields (`detail`, `evidence`, `limitations`, `evidence_summary`, `declared_scope`) for original hostnames, IPs, banners, and certificate fingerprints.
+- **`shareable`:** Builds brand-new allowlisted records (original inventory untouched) with **random, export-specific pseudonyms** generated with `secrets.token_hex(16)` across **all six collections** (`sources`, `assets`, `capabilities`, `observations`, `findings`, `relationships`):
+  - Removes `host`, `connected_address`, `source_label`, `raw_banner`, full `fingerprint_sha256`, `declared_scope`, free-text `detail`, arbitrary `reference`, URLs, and imported `limitations`.
+  - Preserves recognised public algorithm names; replaces unknown/vendor-specific algorithm names with random export-local pseudonyms (`unknown-alg-<token>`).
+  - Rewrites **every** graph reference consistently and re-validates referential integrity.
   - **Never** hashes predictable hostnames, **never** truncates fingerprints as a privacy control, and **never** exports the pseudonym mapping.
   - Includes an explicit `privacy_notice` warning that shareable outputs remain potentially sensitive and are **not** guaranteed anonymous.
 
-### 2.6 Untrusted JSON Input Validation
-Imported snapshots are treated as untrusted input with strict limits:
-- File size cap: `2 MiB` per file (`MAX_SNAPSHOT_BYTES`).
-- Cumulative import cap: `16 MiB` (`MAX_CUMULATIVE_IMPORT_BYTES`), max `100` files (`MAX_IMPORT_FILES`).
-- Max JSON nesting depth: `16` (`MAX_JSON_DEPTH`); max collection length: `1024` (`MAX_COLLECTION_ITEMS`).
-- Strict UTF-8 decoding, duplicate JSON key rejection (`object_pairs_hook`), non-finite float rejection (`NaN`, `Infinity`, `-Infinity`).
-- Exact schema-version allowlist (`"0.1-prototype"`), strict field-type/value validation, strict allowlisted fields (arbitrary extra keys rejected).
-- Referential integrity check (`verify_referential_integrity`) run before export.
-- Generic `DiscoveryError` messages without leaking raw file contents or parser internals.
+### 2.6 Untrusted JSON Input Validation & Imported Trust
+- **Imported trust:** Offline JSON imports never automatically receive independently verified or authenticated status (`verification_status: "imported_claim_unverified"`, `authenticated: false`). Originating collector claims are preserved separately (`reported_peer_validation`, `reported_server_identity_verified`, `reported_client_authenticated: false`).
+- **Atomic staging & conflict handling:** Primary certificate identity is the full 64-hex SHA-256 fingerprint (`asset_cert:<sha256>`). Policy-derived `pqc_public_key_signal` stays on observations/relationships. Contradictory intrinsic certificate metadata raises `DiscoveryError` with zero partial mutation.
+- **Parser & resource limits:** File cap `2 MiB`, cumulative cap `16 MiB`, max `100` files, JSON nesting depth `16` (`RecursionError` caught safely), collection size `1024`, strict UTF-8, duplicate key rejection, non-finite float rejection **including exponent overflow (`1e309`)**, aggregate graph caps (`10000` assets/capabilities/observations, `50000` relationships), and repeated algorithm/evidence deduplication.
+- **Semantic validation:** Observed TLS requires `certificate` + `negotiated_tls` (`version` & `cipher_suite`); observed SSH Stage 1 requires `advertised_algorithms` and requires `negotiated_algorithms`/`verified_host_keys` to remain `null`; partial/failed records cannot claim complete observation status; contradictory source-specific fields are rejected.
+- **Graph integrity:** Enforces ID uniqueness, exact prefix/type matching, and relation-specific edge typing across all six collections.
 
 ### 2.7 CycloneDX Compatibility
 - `cbom_compliance_status` is fixed to `"not_validated"`.

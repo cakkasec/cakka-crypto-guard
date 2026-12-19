@@ -27,7 +27,13 @@ FP_A = "a" * 64
 FP_B = "b" * 64
 
 
-def sample_cert_record(fp=FP_A, observed_at="2026-12-19T10:00:00+00:00", findings=None):
+def sample_cert_record(
+    fp=FP_A,
+    observed_at="2026-12-19T10:00:00+00:00",
+    bits=2048,
+    pqc_signal="classical_quantum_vulnerable",
+    findings=None,
+):
     return {
         "schema_version": "0.1-prototype",
         "tool_version": "0.1.0.dev0",
@@ -40,10 +46,10 @@ def sample_cert_record(fp=FP_A, observed_at="2026-12-19T10:00:00+00:00", finding
             "not_before": "2026-01-01T00:00:00+00:00",
             "not_after": "2027-01-01T00:00:00+00:00",
             "public_key_family": "RSA",
-            "public_key_bits": 2048,
+            "public_key_bits": bits,
             "signature_algorithm_oid": "1.2.840.113549.1.1.11",
             "signature_hash": "sha256",
-            "pqc_public_key_signal": "classical_quantum_vulnerable",
+            "pqc_public_key_signal": pqc_signal,
         },
         "findings": findings if findings is not None else [],
     }
@@ -90,10 +96,19 @@ def sample_ssh_record(
     status="observed",
     include_kex=True,
     raw_banner=None,
+    kex_list=None,
+    detail_override=None,
+    reference_override=None,
+    limitations_override=None,
+    evidence_override=None,
 ):
     adv = (
         {
-            "kex_algorithms": ["mlkem768x25519-sha256", "vendor-unknown-kex@example.invalid"],
+            "kex_algorithms": (
+                kex_list
+                if kex_list is not None
+                else ["mlkem768x25519-sha256", "vendor-unknown-kex@example.invalid"]
+            ),
             "server_host_key_algorithms": ["ssh-ed25519"],
             "encryption_algorithms_client_to_server": ["chacha20-poly1305@openssh.com"],
             "encryption_algorithms_server_to_client": ["aes256-gcm@openssh.com"],
@@ -126,9 +141,9 @@ def sample_ssh_record(
                 "reference_basis": "cakka_security_policy",
                 "severity": "medium",
                 "confidence": "advertised",
-                "detail": f"Peer {host} ({connected_address}) advertised hmac-sha1.",
-                "evidence": ["hmac-sha1"],
-                "reference": "Cakka Security policy / RFC 6668",
+                "detail": detail_override or f"Peer {host} ({connected_address}) advertised hmac-sha1.",
+                "evidence": evidence_override if evidence_override is not None else ["hmac-sha1"],
+                "reference": reference_override or "Cakka Security policy / RFC 6668",
             }
         ]
         if include_kex
@@ -149,7 +164,11 @@ def sample_ssh_record(
         "observation_completeness": "banner_and_kexinit" if include_kex else "identification_only",
         "authenticated": False,
         "coverage": "Stage 1 SSH",
-        "limitations": [f"Connected to {connected_address}"],
+        "limitations": (
+            limitations_override
+            if limitations_override is not None
+            else [f"Connected to {connected_address}"]
+        ),
         "ssh": {
             "protocol_version": "2.0",
             "pre_banner_lines_skipped": 0,
@@ -173,7 +192,7 @@ def sample_ssh_record(
                 },
                 "mac_algorithms": {"legacy_migration_recommended": ["hmac-sha1"]},
             }
-            if include_kex
+            if (include_kex and kex_list is None)
             else None,
             "pqc_kex_signal": "hybrid_pqc_advertised" if include_kex else "unknown",
         },
@@ -192,14 +211,13 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(inv["cbom_compliance_status"], "not_validated")
         certs = [a for a in inv["assets"] if a["asset_type"] == "certificate"]
         self.assertEqual(len(certs), 1)
-        # Intrinsic certificate asset must NOT carry contextual verification/source fields.
+        # Intrinsic certificate asset uses full 64-hex SHA-256 fingerprint as ID
+        # and excludes contextual/policy fields.
+        self.assertEqual(certs[0]["asset_id"], f"asset_cert:{FP_A}")
         self.assertNotIn("verification_status", certs[0])
         self.assertNotIn("observed_at", certs[0])
         self.assertNotIn("source_id", certs[0])
-        # Full-length SHA-256 ID (64 hex chars after prefix).
-        prefix, digest = certs[0]["asset_id"].split(":", 1)
-        self.assertEqual(prefix, "asset_cert")
-        self.assertEqual(len(digest), 64)
+        self.assertNotIn("pqc_public_key_signal", certs[0])
 
         self.assertEqual(len(inv["sources"]), 2)
         self.assertEqual(len(inv["observations"]), 2)
@@ -232,7 +250,7 @@ class InventoryTest(unittest.TestCase):
         inv = b.build()
         self.assertEqual(id1, id2)
         self.assertEqual(len(inv["observations"]), 1)
-        self.assertEqual(len(inv["assets"]), 2)  # cert + TLS protocol
+        self.assertEqual(len(inv["assets"]), 2)
 
     def test_4_distinct_records_same_timestamp_do_not_overwrite(self):
         ts = "2026-12-19T12:00:00+00:00"
@@ -250,7 +268,6 @@ class InventoryTest(unittest.TestCase):
         b.add_record(sample_ssh_record(connected_address="198.51.100.10", observed_at="2026-12-19T10:00:00+00:00"))
         b.add_record(sample_ssh_record(connected_address="203.0.113.20", observed_at="2026-12-19T11:00:00+00:00"))
         inv = b.build()
-        # Same endpoint source, two historical observations with distinct IPs.
         self.assertEqual(len(inv["sources"]), 1)
         self.assertEqual(len(inv["observations"]), 2)
         ips = {o["connected_address"] for o in inv["observations"]}
@@ -260,26 +277,24 @@ class InventoryTest(unittest.TestCase):
         b = InventoryBuilder()
         b.add_record(sample_ssh_record())
         inv = b.build()
-        # Unverified SSH observation MUST NOT create verified cryptographic assets.
         self.assertEqual(inv["assets"], [])
         caps = inv["capabilities"]
         self.assertTrue(any(c["name"] == "vendor-unknown-kex@example.invalid" and c["classification"] == "unknown" for c in caps))
         self.assertTrue(any(c["name"] == "kex-strict-s-v00@openssh.com" and c["kind"] == "protocol_extension" and c["pqc_classification"] == "not_applicable" for c in caps))
         self.assertTrue(all(c["capability_state"] == "advertised" for c in caps))
-        # Multi-algorithm finding links to both observation and matching capability.
-        fnd = inv["findings"][0]
-        self.assertEqual(fnd["evidence"], ["hmac-sha1"])
-        applies = [r for r in inv["relationships"] if r["from_id"] == fnd["finding_id"] and r["relation"] == "applies_to"]
-        self.assertGreaterEqual(len(applies), 2)
 
-    def test_7_8_9_shareable_redaction_preserves_integrity_and_original(self):
-        b = InventoryBuilder(declared_scope="Pilot scope")
+    def test_7_8_9_allowlisted_shareable_export_no_leakage_all_6_ids_randomised(self):
+        b = InventoryBuilder(declared_scope="Customer SECRET-CORP Pilot Scope")
         b.add_record(sample_tls_record(host="secret-app.internal.invalid", fp=FP_A))
         b.add_record(
             sample_ssh_record(
                 host="secret-ssh.internal.invalid",
                 connected_address="198.51.100.77",
                 raw_banner="SSH-2.0-InternalCustom_9.1",
+                kex_list=["mlkem768x25519-sha256", "kex@secret-corp.internal.invalid"],
+                detail_override="Observed on SECRET-APP.INTERNAL.INVALID internal-ticket-9988",
+                reference_override="https://wiki.secret-corp.internal.invalid/ssh",
+                limitations_override=["Internal note: token-xyz-123"],
             )
         )
         original = b.build()
@@ -287,38 +302,125 @@ class InventoryTest(unittest.TestCase):
 
         redacted = export_inventory(original, profile="shareable")
         dumped = json.dumps(redacted)
+        dumped_lower = dumped.lower()
 
-        # 7. No original identifying values or original IDs leaked.
+        # No original hostnames, mixed-case variants, vendor algo names, URLs,
+        # free text, declared scope, IPs, banners, or fingerprints.
         for forbidden in (
             "secret-app.internal.invalid",
             "secret-ssh.internal.invalid",
+            "secret-corp.internal.invalid",
+            "kex@secret-corp.internal.invalid",
+            "wiki.secret-corp.internal.invalid",
+            "internal-ticket-9988",
+            "token-xyz-123",
+            "customer secret-corp pilot scope",
             "198.51.100.77",
-            "SSH-2.0-InternalCustom_9.1",
-            FP_A,
-            original["sources"][0]["source_id"],
-            original["observations"][0]["observation_id"],
-            original["findings"][0]["finding_id"],
+            "ssh-2.0-internalcustom_9.1",
+            FP_A.lower(),
         ):
-            self.assertNotIn(forbidden, dumped)
-        self.assertEqual(redacted["redaction_profile"], "shareable")
+            self.assertNotIn(forbidden, dumped_lower)
+
+        # ALL SIX collection identifiers must be freshly randomised.
+        for coll, field in (
+            ("sources", "source_id"),
+            ("assets", "asset_id"),
+            ("capabilities", "capability_id"),
+            ("observations", "observation_id"),
+            ("findings", "finding_id"),
+            ("relationships", "relationship_id"),
+        ):
+            orig_ids = {item[field] for item in original[coll]}
+            red_ids = {item[field] for item in redacted[coll]}
+            self.assertTrue(orig_ids.isdisjoint(red_ids), f"{coll}.{field} was not randomised")
+
+        # Recognised public algorithm names are preserved; unknown pseudonymised.
+        cap_names = {c["name"] for c in redacted["capabilities"]}
+        self.assertIn("mlkem768x25519-sha256", cap_names)
+        self.assertTrue(any(n.startswith("unknown-alg-") for n in cap_names))
+
+        # Graph integrity holds after redaction and original is unchanged.
+        verify_referential_integrity(redacted)
+        self.assertEqual(original, snapshot_before)
         self.assertIn("privacy_notice", redacted)
 
-        # 8. Graph referential integrity remains valid.
-        verify_referential_integrity(redacted)
+    def test_untrusted_offline_tls_import_is_not_verified_or_authenticated(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "tls.json"
+            f.write_text(json.dumps(sample_tls_record(peer_validation="verified_by_runtime")), encoding="utf-8")
+            inv = import_snapshot_files([f], profile="local")
+        obs = inv["observations"][0]
+        self.assertEqual(obs["verification_status"], "imported_claim_unverified")
+        self.assertEqual(obs["verification_context"], "imported_collector_claim")
+        self.assertFalse(obs["independently_verified"])
+        self.assertFalse(obs["authenticated"])
+        self.assertEqual(obs["reported_peer_validation"], "verified_by_runtime")
+        self.assertTrue(obs["reported_server_identity_verified"])
+        self.assertFalse(obs["reported_client_authenticated"])
+        cap = inv["capabilities"][0]
+        self.assertEqual(cap["verification_status"], "imported_claim_unverified")
 
-        # 9. Original inventory is untouched.
-        self.assertEqual(original, snapshot_before)
+    def test_conflicting_cert_metadata_rejected_atomically(self):
+        b = InventoryBuilder()
+        b.add_record(sample_cert_record(fp=FP_A, bits=2048))
+        before = copy.deepcopy(b.build())
+        before_counts = (len(b.sources), len(b.assets), len(b.observations), len(b.relationships))
 
-    def test_10_untrusted_json_inputs_fail_safely(self):
+        with self.assertRaises(DiscoveryError):
+            b.add_record(sample_cert_record(fp=FP_A, bits=4096, observed_at="2026-12-19T11:00:00+00:00"))
+
+        after_counts = (len(b.sources), len(b.assets), len(b.observations), len(b.relationships))
+        self.assertEqual(before_counts, after_counts)
+        self.assertEqual(before["assets"], b.build()["assets"])
+
+    def test_empty_tls_and_contradictory_records_rejected(self):
+        # Empty TLS observation (missing cert and negotiated_tls)
+        empty_tls = {
+            "schema_version": "0.1-prototype",
+            "source": {"type": "tls_endpoint", "host": "a.invalid", "port": 443},
+            "status": "observed",
+            "findings": [],
+        }
+        with self.assertRaises(DiscoveryError):
+            InventoryBuilder().add_record(empty_tls)
+
+        # Invalid SSH Stage 1 non-null negotiated_algorithms
+        bad_ssh_neg = sample_ssh_record()
+        bad_ssh_neg["ssh"]["negotiated_algorithms"] = {"kex": "curve25519-sha256"}
+        with self.assertRaises(DiscoveryError):
+            InventoryBuilder().add_record(bad_ssh_neg)
+
+        # Invalid SSH Stage 1 non-null verified_host_keys
+        bad_ssh_hk = sample_ssh_record()
+        bad_ssh_hk["ssh"]["verified_host_keys"] = ["ssh-ed25519"]
+        with self.assertRaises(DiscoveryError):
+            InventoryBuilder().add_record(bad_ssh_hk)
+
+        # Contradictory source-specific section (ssh inside tls_endpoint)
+        mixed = sample_tls_record()
+        mixed["ssh"] = {"protocol_version": "2.0"}
+        with self.assertRaises(DiscoveryError):
+            InventoryBuilder().add_record(mixed)
+
+        # Partial record claiming complete observation_completeness
+        bad_partial = sample_ssh_record(status="partial", include_kex=False)
+        bad_partial["observation_completeness"] = "banner_and_kexinit"
+        with self.assertRaises(DiscoveryError):
+            InventoryBuilder().add_record(bad_partial)
+
+    def test_10_untrusted_json_inputs_recursion_and_exponent_overflow(self):
         bad_payloads = [
             b"",
             b"not json",
             b"\xff\xfe",
-            b'{"status": "observed", "status": "error"}',  # duplicate key
-            b'{"x": NaN}',                                # non-finite
-            b'{"schema_version": "9.9-unknown"}',         # unsupported schema
+            b'{"status": "observed", "status": "error"}',
+            b'{"x": NaN}',
+            b'{"x": 1e309}',
+            b'{"x": -1e309}',
+            b'{"schema_version": "9.9-unknown"}',
             b'{"schema_version": "0.1-prototype", "extra": 1, "status": "observed", "source": {"type": "public_certificate_file"}}',
             b"[" * (MAX_JSON_DEPTH + 2) + b"]" * (MAX_JSON_DEPTH + 2),
+            b"[" * 1500 + b"]" * 1500,  # RecursionError handled safely
             b" " * (MAX_SNAPSHOT_BYTES + 1),
         ]
         for raw in bad_payloads:
@@ -349,11 +451,33 @@ class InventoryTest(unittest.TestCase):
         self.assertFalse(cov["organisation_inventory_complete"])
         self.assertIn("does_not_imply_security_or_compliance", cov["security_conclusion"])
 
-        # Partial observation marks scope incomplete.
         b.add_record(sample_ssh_record(status="partial", include_kex=False))
         inv2 = b.build()
         self.assertEqual(inv2["coverage_summary"]["scope_completion_status"], "incomplete")
         self.assertEqual(inv2["coverage_summary"]["partial_observations"], 1)
+
+    def test_repeated_evidence_deduplicated_in_relationships(self):
+        b = InventoryBuilder()
+        b.add_record(sample_ssh_record(evidence_override=["hmac-sha1", "hmac-sha1", "hmac-sha1"]))
+        inv = b.build()
+        fnd = inv["findings"][0]
+        applies = [r for r in inv["relationships"] if r["from_id"] == fnd["finding_id"] and r["relation"] == "applies_to"]
+        # One link to observation + one link to hmac-sha1 capability (not 3 duplicates).
+        self.assertEqual(len(applies), 2)
+
+    def test_graph_integrity_rejects_duplicate_and_mismatched_edges(self):
+        b = InventoryBuilder()
+        b.add_record(sample_tls_record())
+        inv = b.build()
+        dup = copy.deepcopy(inv)
+        dup["sources"].append(copy.deepcopy(dup["sources"][0]))
+        with self.assertRaises(DiscoveryError):
+            verify_referential_integrity(dup)
+
+        bad_edge = copy.deepcopy(inv)
+        bad_edge["relationships"][0]["from_id"] = bad_edge["assets"][0]["asset_id"]
+        with self.assertRaises(DiscoveryError):
+            verify_referential_integrity(bad_edge)
 
     def test_legacy_error_record_and_cli_inventory(self):
         b = InventoryBuilder()
@@ -374,9 +498,6 @@ class InventoryTest(unittest.TestCase):
             parsed = json.loads(out.getvalue())
             self.assertEqual(parsed["redaction_profile"], "shareable")
             verify_referential_integrity(parsed)
-            # Direct library call produces valid local inventory.
-            local_inv = import_snapshot_files([f1, f2], declared_scope="local test", profile="local")
-            self.assertEqual(local_inv["redaction_profile"], "local")
 
     def test_collision_conflict_detection(self):
         reg: dict[str, dict] = {}
