@@ -46,6 +46,15 @@ crypto-guard ssh example.com --port 22 --authorized
 
 The raw SSH server version banner is omitted by default to minimise infrastructure fingerprinting. Pass `--include-banner` only if explicitly needed and treat the output as more sensitive. Stage 1 reports **advertised** `SSH_MSG_KEXINIT` algorithm lists and protocol extension indicators (`ext-info-s`, `kex-strict-s-v00@openssh.com`), not negotiated algorithms, host key sizes or verified server identity.
 
+Merge operator-selected collector JSON snapshots offline into a unified `0.2-inventory` view:
+
+```bash
+crypto-guard inventory reports/cert.json reports/tls.json reports/ssh.json --profile local
+crypto-guard inventory reports/cert.json reports/tls.json --profile shareable --scope "Internal pilot"
+```
+
+The `shareable` profile builds an allowlisted export with fresh random export-local identifiers across all six collections, pseudonymises unknown/vendor algorithm names, and omits hostnames, IPs, banners, fingerprints, free text, URLs, and declared scope descriptions. Shareable outputs remain potentially sensitive and are not guaranteed anonymous. Offline JSON imports never confer independent verification or authentication status.
+
 The tool writes JSON to standard output. Redirect it only to an approved, access-controlled location:
 
 ```bash

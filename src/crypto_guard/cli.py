@@ -7,6 +7,7 @@ from pathlib import Path
 from cryptography.exceptions import UnsupportedAlgorithm
 from . import __version__
 from .core import DiscoveryError, inspect_file, inspect_tls
+from .inventory import import_snapshot_files
 from .ssh import DEFAULT_SSH_PORT, DEFAULT_TIMEOUT_SECONDS, inspect_ssh
 
 
@@ -36,18 +37,34 @@ def main(argv=None):
     )
     ssh_cmd.add_argument("--authorized", action="store_true", required=True,
                          help="Confirm explicit permission to connect to the target.")
+    inv_cmd = commands.add_parser(
+        "inventory",
+        help="Offline merge of operator-selected collector JSON snapshots into schema 0.2-inventory.",
+    )
+    inv_cmd.add_argument("files", nargs="+", type=Path,
+                         help="Collector JSON snapshot files to import locally (no network access).")
+    inv_cmd.add_argument("--profile", choices=("local", "shareable"), default="local",
+                         help="Export profile: 'local' (default) or 'shareable' (randomised pseudonyms).")
+    inv_cmd.add_argument("--scope", default=None,
+                         help="Optional declared assessment scope description.")
     args = parser.parse_args(argv)
     try:
         if args.command == "certificate":
             result = inspect_file(args.path)
         elif args.command == "tls":
             result = inspect_tls(args.host, args.port)
-        else:
+        elif args.command == "ssh":
             result = inspect_ssh(
                 args.host,
                 args.port,
                 timeout=args.timeout,
                 include_banner=args.include_banner,
+            )
+        else:
+            result = import_snapshot_files(
+                args.files,
+                declared_scope=args.scope,
+                profile=args.profile,
             )
     except (DiscoveryError, UnsupportedAlgorithm, ValueError, OSError):
         # Do not echo paths, certificate bytes, parser errors or environment details.

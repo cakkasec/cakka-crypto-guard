@@ -42,6 +42,13 @@ Explicit operator scope -> collector -> metadata normalisation -> preliminary as
 | Max TCP connect attempts per host | `4` resolved addresses | Project-specific safety limit (shared monotonic deadline) |
 | Socket timeout / deadline | `0.5–30.0` seconds (default `5.0`) | Project-specific safety limit (note: `getaddrinfo` DNS may block longer) |
 
+### Phase 1D inventory import trust boundaries and resource limits
+
+- **Offline & direct library trust boundary:** Both offline JSON snapshots (`crypto-guard inventory`, `import_snapshot_files()`) and caller-supplied dicts passed to `InventoryBuilder.add_record()` are treated as untrusted input. Originating collector claims (such as TLS `verified_by_runtime`) are preserved separately as `reported_*` metadata, never promoted to independently verified or authenticated status (`verification_status: "imported_claim_unverified"`, `authenticated: false`). Only the unexported internal `_TRUSTED_RUNTIME_TOKEN` path may record runtime verification. TLS server identity verification is never treated as client authentication or organisation-wide trust.
+- **Certificate conflict handling:** Certificate assets are keyed by full 64-hex SHA-256 fingerprint (`asset_cert:<sha256>`). Contradictory intrinsic metadata for the same fingerprint raises `DiscoveryError`. All record ingestion uses atomic staging that enforces aggregate limits (`10000` sources/assets/capabilities/observations/findings, `50000` relationships) before allocation so rejected records never partially mutate the inventory.
+- **Allowlisted `shareable` export:** Applies explicit field **and value** allowlists (including an exact reviewed set of public TLS cipher names rather than a regex, plus allowlists for key families, OIDs, hashes, PQC signals, rules versions, completeness, reported validation, and relationship contexts). Generates fresh random export-local IDs across all six collections (including `capabilities`), pseudonymises unknown/vendor algorithm names, and omits free text, URLs, internal references, declared scope, hostnames, IPs, banners, and fingerprints.
+- **Graph provenance & import limits:** `verify_referential_integrity()` verifies ID uniqueness, prefix types, `observed_by` source matching, certificate/protocol asset-type matching, and finding observation matching. Import caps: `2 MiB` per file, `16 MiB` cumulative, max `100` files, JSON nesting depth `16` (`RecursionError` caught safely), collection size `1024`, non-finite numbers including exponent overflow (`1e309`) rejected, and repeated algorithm/evidence deduplication.
+
 ## Next architecture increments
 
 - Optional tightly scoped SSH and certificate-store discovery after privacy review.
