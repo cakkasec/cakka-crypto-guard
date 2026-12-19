@@ -6,7 +6,7 @@ An open-source, local-first cryptographic asset discovery toolkit from Cakka Sec
 
 ## Who it is for
 
-IT and security teams, particularly resource-constrained organisations in Myanmar and Southeast Asia, can use the software free of charge under Apache-2.0. Community use does not require an account or paid service. Organisations can optionally engage Cakka Security for scoped professional assessments, interpretation, remediation planning and training.
+IT and security teams in companies and civil-society organisations anywhere — including Finland, Myanmar and beyond — can use the software free of charge under Apache-2.0. It is especially designed for smaller or resource-constrained teams that do not have an enterprise cryptographic inventory platform. Community use does not require an account or paid service. Organisations can optionally engage Cakka Security for scoped professional assessments, interpretation, remediation planning and training.
 
 ## Getting started
 
