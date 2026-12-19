@@ -1,0 +1,74 @@
+{
+  "schema_version": "0.2-local-certificates",
+  "tool_version": "0.1.0a1",
+  "observed_at": "2026-12-19T12:00:00+00:00",
+  "source": {
+    "type": "local_certificate_directory",
+    "scan_id": "00000000000000000000000000000001",
+    "platform": "linux"
+  },
+  "status": "observed",
+  "observation_completeness": "selected_scope_enumerated",
+  "authenticated": false,
+  "scope": {
+    "recursive": false,
+    "include_paths": false,
+    "local_confirmed": true
+  },
+  "coverage": {
+    "stop_reason": "finished",
+    "entries_examined": 1,
+    "candidate_open_attempts": 1,
+    "bytes_read": 800,
+    "certificate_parse_attempts": 1,
+    "certificate_occurrences": 1,
+    "outcome_counts": {
+      "observed": 1,
+      "directory_opened": 0,
+      "excluded_extension": 0,
+      "excluded_hidden": 0,
+      "excluded_symlink_or_reparse": 0,
+      "excluded_special_file": 0,
+      "excluded_hardlink": 0,
+      "excluded_cross_device": 0,
+      "excluded_repeated_directory": 0,
+      "excluded_nonrecursive": 0,
+      "excluded_depth": 0,
+      "invalid_format": 0,
+      "metadata_unsupported": 0,
+      "inaccessible": 0,
+      "directory_enumeration_failed": 0,
+      "changed_during_read": 0,
+      "file_too_large": 0,
+      "bundle_too_large": 0,
+      "not_attempted_budget": 0,
+      "omitted_output_budget": 0
+    }
+  },
+  "entries": [
+    {
+      "entry_id": 1,
+      "depth": 1,
+      "outcome": "observed",
+      "relative_path": null,
+      "candidate_open_attempted": true,
+      "bytes_read": 800,
+      "certificate_parse_attempts": 1,
+      "certificates": [
+        {
+          "certificate": {
+            "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "not_before": "2026-01-01T00:00:00+00:00",
+            "not_after": "2028-01-01T00:00:00+00:00",
+            "public_key_family": "RSA",
+            "public_key_bits": 2048,
+            "signature_algorithm_oid": "1.2.840.113549.1.1.11",
+            "signature_hash": "sha256",
+            "pqc_public_key_signal": "classical_quantum_vulnerable"
+          },
+          "findings": []
+        }
+      ]
+    }
+  ]
+}

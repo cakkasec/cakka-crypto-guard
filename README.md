@@ -2,7 +2,7 @@
 
 An open-source, local-first cryptographic asset discovery toolkit from Cakka Security.
 
-**Status: early development prototype.** The current version inventories an explicitly supplied public X.509 certificate, observes one authorised TLS endpoint, or observes Stage 1 advertised SSH-2 transport metadata on one authorised SSH endpoint. It produces a small JSON inventory and preliminary findings. It is not a comprehensive cryptographic audit, a compliance attestation, a CBOM generator or an assessment of an organisation's overall quantum readiness.
+**Status: v0.1.0-alpha.1 developer preview.** Inventory public X.509 certificates, discover cryptographic metadata from explicitly authorised TLS and SSH endpoints, and combine local JSON snapshots into a unified inventory. Local directory discovery is available on Linux and macOS. This preview is intended for controlled evaluations and community feedback. It is not a comprehensive cryptographic audit, a compliance attestation, a validated CBOM generator or an assessment of an organisation's overall quantum readiness.
 
 ## Who it is for
 
@@ -13,7 +13,7 @@ IT and security teams, particularly resource-constrained organisations in Myanma
 Requires Python 3.11 or later. Installation may require network access to obtain the Python dependency. Scans are local except for explicitly authorised TLS or SSH connections; no vendor account is needed.
 
 ```bash
-git clone https://github.com/cakkasec/cakka-crypto-guard.git
+git clone --branch v0.1.0-alpha.1 https://github.com/cakkasec/cakka-crypto-guard.git
 cd cakka-crypto-guard
 python -m venv .venv
 # macOS/Linux:
@@ -21,8 +21,11 @@ source .venv/bin/activate
 # Windows PowerShell, instead:
 # .venv\Scripts\Activate.ps1
 python -m pip install .
+crypto-guard --version
 crypto-guard --help
 ```
+
+Try the [offline quick-start](docs/QUICKSTART.md) and [synthetic examples](examples/README.md) before collecting real data. The alpha is distributed from GitHub source, not PyPI. Python 3.11–3.13 are covered by CI on Linux, macOS and Windows; local directory discovery is Linux/macOS only.
 
 Inspect a public certificate file (one PEM or DER X.509 certificate, maximum 1 MiB):
 
@@ -85,6 +88,8 @@ Create the reports directory yourself first. Inventory data is sensitive. Do not
 - [Project charter](docs/CHARTER.md)
 - [Technical architecture and threat model](docs/ARCHITECTURE.md)
 - [Development roadmap](docs/ROADMAP.md)
+- [Offline quick-start](docs/QUICKSTART.md)
+- [Release notes](CHANGELOG.md)
 - [Privacy](PRIVACY.md)
 - [Vulnerability reporting](SECURITY.md)
 - [Contributing](CONTRIBUTING.md)

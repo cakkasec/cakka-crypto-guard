@@ -1,0 +1,174 @@
+{
+  "schema_version": "0.2-inventory",
+  "tool_version": "0.1.0a1",
+  "generated_at": "2026-12-19T15:53:59.752845+00:00",
+  "redaction_profile": "local",
+  "cbom_compliance_status": "not_validated",
+  "coverage_summary": {
+    "declared_scope": null,
+    "observations_by_status": {
+      "observed": 2,
+      "partial": 0,
+      "error": 0
+    },
+    "sources_assessed": 1,
+    "partial_observations": 0,
+    "failed_observations": 0,
+    "known_limitations": [
+      "Local public certificate file metadata only; no chain or trust validation performed.",
+      "Local public certificate file metadata only; presence does not establish trust, deployment, or private-key possession.",
+      "Relative paths are stripped during inventory ingestion."
+    ],
+    "scope_completion_status": "not_declared",
+    "organisation_inventory_complete": false,
+    "security_conclusion": "not_assessed_no_findings_does_not_imply_security_or_compliance"
+  },
+  "sources": [
+    {
+      "source_id": "source:aa3a220a27f27ddf6293002ec53b5cc9c28153752b6daeabcb246851223465b2",
+      "source_type": "local_certificate_directory",
+      "scan_id": "00000000000000000000000000000001",
+      "platform": "linux",
+      "evidence_digest": "69922695e74100acfe7f271ab38c788a1ae74e1fe4b76a27ce73d2fc6e318089",
+      "host": null,
+      "port": null,
+      "source_label": null
+    }
+  ],
+  "assets": [
+    {
+      "asset_id": "asset_cert:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "asset_type": "certificate",
+      "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "not_before": "2026-01-01T00:00:00+00:00",
+      "not_after": "2028-01-01T00:00:00+00:00",
+      "public_key_family": "RSA",
+      "public_key_bits": 2048,
+      "signature_algorithm_oid": "1.2.840.113549.1.1.11",
+      "signature_hash": "sha256"
+    }
+  ],
+  "capabilities": [],
+  "observations": [
+    {
+      "observation_id": "observation:3a786646ce9393b0be89e68ed25c4cf145ead5a10e136f9438a7bf8de74ca674",
+      "source_id": "source:aa3a220a27f27ddf6293002ec53b5cc9c28153752b6daeabcb246851223465b2",
+      "collector": "local_certificates",
+      "originating_collector": "local_certificate_directory",
+      "ingestion_method": "offline_json_file",
+      "observed_at": "2026-12-19T12:00:00+00:00",
+      "status": "observed",
+      "observation_completeness": "selected_scope_enumerated",
+      "independently_verified": false,
+      "authenticated": false,
+      "reported_peer_validation": null,
+      "reported_server_identity_verified": false,
+      "reported_client_authenticated": false,
+      "verification_status": "imported_claim_unverified",
+      "verification_context": "imported_collector_claim",
+      "confidence": "observed",
+      "pqc_public_key_signal": null,
+      "certificate_asset_id": null,
+      "connected_address": null,
+      "raw_banner": null,
+      "rules_version": null,
+      "source_schema_version": "0.2-local-certificates",
+      "evidence_summary": {
+        "kind": "scan_summary",
+        "stop_reason": "finished",
+        "entries_examined": 1,
+        "certificate_occurrences": 1,
+        "outcome_counts": {
+          "observed": 1,
+          "directory_opened": 0,
+          "excluded_extension": 0,
+          "excluded_hidden": 0,
+          "excluded_symlink_or_reparse": 0,
+          "excluded_special_file": 0,
+          "excluded_hardlink": 0,
+          "excluded_cross_device": 0,
+          "excluded_repeated_directory": 0,
+          "excluded_nonrecursive": 0,
+          "excluded_depth": 0,
+          "invalid_format": 0,
+          "metadata_unsupported": 0,
+          "inaccessible": 0,
+          "directory_enumeration_failed": 0,
+          "changed_during_read": 0,
+          "file_too_large": 0,
+          "bundle_too_large": 0,
+          "not_attempted_budget": 0,
+          "omitted_output_budget": 0
+        },
+        "recursive": false
+      },
+      "limitations": [
+        "Local public certificate file metadata only; presence does not establish trust, deployment, or private-key possession.",
+        "Relative paths are stripped during inventory ingestion."
+      ]
+    },
+    {
+      "observation_id": "observation:d7529fb9c4d16f7907346f7dae3465eff9f74d776240d5e41e8343453bd32fc2",
+      "source_id": "source:aa3a220a27f27ddf6293002ec53b5cc9c28153752b6daeabcb246851223465b2",
+      "collector": "local_certificates",
+      "originating_collector": "local_certificate_directory",
+      "ingestion_method": "offline_json_file",
+      "observed_at": "2026-12-19T12:00:00+00:00",
+      "status": "observed",
+      "observation_completeness": "single_certificate",
+      "independently_verified": false,
+      "authenticated": false,
+      "reported_peer_validation": null,
+      "reported_server_identity_verified": false,
+      "reported_client_authenticated": false,
+      "verification_status": "imported_claim_unverified",
+      "verification_context": "imported_collector_claim",
+      "confidence": "observed",
+      "pqc_public_key_signal": "classical_quantum_vulnerable",
+      "certificate_asset_id": "asset_cert:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "connected_address": null,
+      "raw_banner": null,
+      "rules_version": null,
+      "source_schema_version": "0.2-local-certificates",
+      "evidence_summary": {
+        "kind": "certificate_occurrence",
+        "entry_id": 1,
+        "certificate_index": 0,
+        "certificate_fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "limitations": [
+        "Local public certificate file metadata only; no chain or trust validation performed."
+      ]
+    }
+  ],
+  "findings": [],
+  "relationships": [
+    {
+      "relationship_id": "relationship:69400d76d5a6849f97badac15fb62bf6aaf2a6eea3e2bb8f0aec1fb375e884f7",
+      "from_id": "source:aa3a220a27f27ddf6293002ec53b5cc9c28153752b6daeabcb246851223465b2",
+      "relation": "contains_public_certificate",
+      "to_id": "asset_cert:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "observation_id": "observation:d7529fb9c4d16f7907346f7dae3465eff9f74d776240d5e41e8343453bd32fc2",
+      "context": {
+        "usage_role": "public_certificate_metadata",
+        "verification_status": "imported_claim_unverified",
+        "verification_context": "imported_collector_claim",
+        "pqc_public_key_signal": "classical_quantum_vulnerable"
+      }
+    },
+    {
+      "relationship_id": "relationship:81a96be66e588a4c926986cd27a300716ace05092cfdab004bdc228396012678",
+      "from_id": "observation:d7529fb9c4d16f7907346f7dae3465eff9f74d776240d5e41e8343453bd32fc2",
+      "relation": "observed_by",
+      "to_id": "source:aa3a220a27f27ddf6293002ec53b5cc9c28153752b6daeabcb246851223465b2",
+      "observation_id": "observation:d7529fb9c4d16f7907346f7dae3465eff9f74d776240d5e41e8343453bd32fc2"
+    },
+    {
+      "relationship_id": "relationship:a8db436a5c00ce15486e145425eedbe547b0679f3ba2887df37e5756db4db243",
+      "from_id": "observation:3a786646ce9393b0be89e68ed25c4cf145ead5a10e136f9438a7bf8de74ca674",
+      "relation": "observed_by",
+      "to_id": "source:aa3a220a27f27ddf6293002ec53b5cc9c28153752b6daeabcb246851223465b2",
+      "observation_id": "observation:3a786646ce9393b0be89e68ed25c4cf145ead5a10e136f9438a7bf8de74ca674"
+    }
+  ]
+}
