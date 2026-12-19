@@ -46,6 +46,14 @@ crypto-guard ssh example.com --port 22 --authorized
 
 The raw SSH server version banner is omitted by default to minimise infrastructure fingerprinting. Pass `--include-banner` only if explicitly needed and treat the output as more sensitive. Stage 1 reports **advertised** `SSH_MSG_KEXINIT` algorithm lists and protocol extension indicators (`ext-info-s`, `kex-strict-s-v00@openssh.com`), not negotiated algorithms, host key sizes or verified server identity.
 
+Run extended verified TLS discovery (`0.2-tls-extended`) with optional bounded TLS 1.2/1.3 probes (no insecure fallback, no TLS 1.0/1.1 probing):
+
+```bash
+crypto-guard tls-extended example.com --port 443 --probe-versions --probe-ciphers --authorized
+```
+
+The existing `crypto-guard tls` command remains unchanged. Extended TLS resolves the target once, pins all probes to the baseline socket address while preserving SNI/hostname verification, enforces `MAX_BASELINE_CONNECT_ATTEMPTS=4`, `MAX_TOTAL_CONNECT_ATTEMPTS=12`, and `MAX_TOTAL_PROBES=12` under a shared monotonic deadline, and stops immediately if baseline verification fails.
+
 Merge operator-selected collector JSON snapshots offline into a unified `0.2-inventory` view:
 
 ```bash

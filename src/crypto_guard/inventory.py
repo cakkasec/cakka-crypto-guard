@@ -34,8 +34,15 @@ from .ssh import (
     MAX_ALGORITHM_NAME_BYTES,
 )
 
+from .tls_extended import (
+    MAX_CHAIN_CERTS,
+    MAX_TOTAL_PROBES,
+    PROBE_OUTCOMES,
+    TLS_EXTENDED_SCHEMA_VERSION,
+)
+
 INVENTORY_SCHEMA_VERSION = "0.2-inventory"
-SUPPORTED_INPUT_SCHEMAS = frozenset({"0.1-prototype"})
+SUPPORTED_INPUT_SCHEMAS = frozenset({"0.1-prototype", TLS_EXTENDED_SCHEMA_VERSION})
 
 MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024           # 2 MiB per file
 MAX_CUMULATIVE_IMPORT_BYTES = 16 * 1024 * 1024  # 16 MiB total
@@ -162,14 +169,30 @@ _VALID_VERIFICATION_CONTEXTS = frozenset({
 _VALID_USAGE_ROLES = frozenset({
     "public_certificate_metadata",
     "tls_server_leaf_certificate",
+    "runtime_validated_chain_certificate",
 })
+_VALID_CHAIN_PROVENANCES = frozenset({
+    "peer_leaf_presented",
+    "runtime_validated_chain_member",
+})
+_VALID_CHAIN_STATUSES = frozenset({
+    "complete_runtime_chain",
+    "chain_unavailable_on_runtime",
+    "empty",
+    "truncated",
+    "incomplete",
+    "unavailable",
+})
+_VALID_PROBE_KINDS = frozenset({"baseline", "protocol_version", "tls12_cipher"})
 _VALID_SOURCE_TYPES = frozenset({
     "public_certificate_file",
     "tls_endpoint",
     "ssh_endpoint",
     "unknown_legacy_error",
 })
-_VALID_COLLECTORS = frozenset({"certificate_file", "tls_verified", "ssh_stage1", "unknown_legacy_error"})
+_VALID_COLLECTORS = frozenset({
+    "certificate_file", "tls_verified", "tls_extended", "ssh_stage1", "unknown_legacy_error",
+})
 _VALID_ORIGINATING_COLLECTORS = frozenset({
     "public_certificate_file", "tls_endpoint", "ssh_endpoint", "legacy_cli_error",
 })
@@ -309,9 +332,68 @@ _FINDING_KEYS = frozenset({
 })
 _SOURCE_KEYS_BY_TYPE: dict[str, frozenset[str]] = {
     "public_certificate_file": frozenset({"type", "source_label"}),
-    "tls_endpoint": frozenset({"type", "host", "port"}),
+    "tls_endpoint": frozenset({"type", "host", "port", "connected_address"}),
     "ssh_endpoint": frozenset({"type", "host", "port", "connected_address"}),
 }
+_TLS_EXT_TOP_KEYS = frozenset({
+    "schema_version",
+    "tool_version",
+    "rules_version",
+    "observed_at",
+    "source",
+    "status",
+    "observation_completeness",
+    "authenticated",
+    "probe_budget",
+    "policy_notes",
+    "coverage",
+    "limitations",
+    "probes",
+    "findings",
+})
+_TLS_EXT_BUDGET_KEYS = frozenset({
+    "max_baseline_connect_attempts",
+    "max_total_connect_attempts",
+    "max_total_probes",
+    "tcp_attempts_used",
+    "probes_recorded",
+})
+_TLS_EXT_POLICY_KEYS = frozenset({
+    "tls10_tls11_probed",
+    "deprecated_probe_status",
+    "insecure_fallback_allowed",
+})
+_TLS_EXT_PROBE_KEYS = frozenset({
+    "probe_id",
+    "probe_kind",
+    "requested",
+    "negotiated",
+    "outcome",
+    "status",
+    "observation_completeness",
+    "observed_at",
+    "connected_address",
+    "peer_validation",
+    "certificate",
+    "chain_status",
+    "chain_certificates",
+    "pqc_key_establishment_signal",
+    "limitations",
+    "findings",
+})
+_TLS_EXT_REQ_KEYS = frozenset({"protocol_version", "cipher_suite"})
+_TLS_EXT_NEG_KEYS = frozenset({
+    "protocol_version",
+    "cipher_suite",
+    "reported_cipher_secret_bits",
+    "key_exchange_group",
+})
+_TLS_EXT_CHAIN_MEMBER_KEYS = frozenset({
+    "chain_position",
+    "provenance",
+    "usage_role",
+    "certificate",
+})
 
 
 def canonical_json_bytes(obj: Any) -> bytes:
@@ -450,6 +532,154 @@ def parse_snapshot_json(raw: bytes) -> dict[str, Any]:
     return validate_snapshot_record(data)
 
 
+def _validate_certificate_dict(cert: Any, label: str = "certificate") -> None:
+    if not isinstance(cert, dict):
+        raise DiscoveryError(f"{label} must be a JSON object.")
+    _require_keys(cert, _CERT_KEYS, label)
+    fp = _require_str(cert.get("fingerprint_sha256"), f"{label}.fingerprint_sha256")
+    if fp is None or not _HEX64_RE.fullmatch(fp):
+        raise DiscoveryError(f"Invalid {label} SHA-256 fingerprint.")
+    _require_iso_timestamp(cert.get("not_before"), f"{label}.not_before", allow_none=True)
+    _require_iso_timestamp(cert.get("not_after"), f"{label}.not_after", allow_none=True)
+    _require_str(cert.get("public_key_family"), f"{label}.public_key_family")
+    bits = _require_int(cert.get("public_key_bits"), f"{label}.public_key_bits", allow_none=True)
+    if bits is not None and not 1 <= bits <= MAX_KEY_BITS:
+        raise DiscoveryError(f"Invalid {label}.public_key_bits.")
+    _require_str(cert.get("signature_algorithm_oid"), f"{label}.signature_algorithm_oid", allow_none=True)
+    _require_str(cert.get("signature_hash"), f"{label}.signature_hash", allow_none=True)
+    _require_str(cert.get("pqc_public_key_signal"), f"{label}.pqc_public_key_signal", allow_none=True)
+
+
+def _validate_tls_extended_record(record: dict[str, Any]) -> dict[str, Any]:
+    _require_keys(record, _TLS_EXT_TOP_KEYS, "tls_extended_snapshot")
+    _require_str(record.get("tool_version"), "tool_version", allow_none=True)
+    _require_str(record.get("rules_version"), "rules_version", allow_none=True)
+    _require_iso_timestamp(record.get("observed_at"), "observed_at", allow_none=True)
+    status = _require_str(record.get("status"), "status")
+    if status not in {"observed", "partial", "error"}:
+        raise DiscoveryError("Invalid observation status.")
+    completeness = _require_str(
+        record.get("observation_completeness"), "observation_completeness", allow_none=True
+    )
+    if status in {"partial", "error"} and completeness in _COMPLETE_COMPLETENESS_VALUES:
+        raise DiscoveryError("Partial or failed record cannot claim complete observation status.")
+    _require_bool(record.get("authenticated"), "authenticated", allow_none=True)
+    _require_str(record.get("coverage"), "coverage", allow_none=True)
+    _require_str_list(record.get("limitations"), "limitations", allow_none=True)
+
+    source = record.get("source")
+    if not isinstance(source, dict) or source.get("type") != "tls_endpoint":
+        raise DiscoveryError("0.2-tls-extended source.type must be tls_endpoint.")
+    _require_keys(source, _SOURCE_KEYS_BY_TYPE["tls_endpoint"], "source")
+    host = _require_str(source.get("host"), "source.host")
+    if not host:
+        raise DiscoveryError("source.host must be non-empty.")
+    port = _require_int(source.get("port"), "source.port")
+    if port is None or not 1 <= port <= 65535:
+        raise DiscoveryError("Invalid source.port.")
+    _require_str(source.get("connected_address"), "source.connected_address", allow_none=True)
+
+    budget = record.get("probe_budget")
+    if budget is not None:
+        if not isinstance(budget, dict):
+            raise DiscoveryError("probe_budget must be an object.")
+        _require_keys(budget, _TLS_EXT_BUDGET_KEYS, "probe_budget")
+        used = _require_int(budget.get("tcp_attempts_used"), "probe_budget.tcp_attempts_used", allow_none=True)
+        if used is not None and not 0 <= used <= MAX_TOTAL_PROBES:
+            raise DiscoveryError("probe_budget.tcp_attempts_used exceeded safety bound.")
+
+    policy = record.get("policy_notes")
+    if policy is not None:
+        if not isinstance(policy, dict):
+            raise DiscoveryError("policy_notes must be an object.")
+        _require_keys(policy, _TLS_EXT_POLICY_KEYS, "policy_notes")
+
+    probes = record.get("probes")
+    if not isinstance(probes, list) or not 1 <= len(probes) <= MAX_TOTAL_PROBES:
+        raise DiscoveryError("probes must contain between 1 and MAX_TOTAL_PROBES entries.")
+    for probe in probes:
+        if not isinstance(probe, dict):
+            raise DiscoveryError("probe entry must be an object.")
+        _require_keys(probe, _TLS_EXT_PROBE_KEYS, "probe")
+        _require_str(probe.get("probe_id"), "probe.probe_id")
+        pkind = _require_str(probe.get("probe_kind"), "probe.probe_kind")
+        if pkind not in _VALID_PROBE_KINDS:
+            raise DiscoveryError("Invalid probe.probe_kind.")
+        outcome = _require_str(probe.get("outcome"), "probe.outcome")
+        if outcome not in PROBE_OUTCOMES:
+            raise DiscoveryError("Invalid probe.outcome.")
+        pstatus = _require_str(probe.get("status"), "probe.status")
+        if pstatus not in {"observed", "partial", "error"}:
+            raise DiscoveryError("Invalid probe.status.")
+        pcomp = _require_str(probe.get("observation_completeness"), "probe.observation_completeness", allow_none=True)
+        if pstatus in {"partial", "error"} and pcomp in _COMPLETE_COMPLETENESS_VALUES:
+            raise DiscoveryError("Partial or failed probe cannot claim complete observation status.")
+        _require_iso_timestamp(probe.get("observed_at"), "probe.observed_at", allow_none=True)
+        _require_str(probe.get("connected_address"), "probe.connected_address", allow_none=True)
+        _require_str(probe.get("peer_validation"), "probe.peer_validation", allow_none=True)
+        _require_str(probe.get("chain_status"), "probe.chain_status", allow_none=True)
+        _require_str(probe.get("pqc_key_establishment_signal"), "probe.pqc_key_establishment_signal", allow_none=True)
+        _require_str_list(probe.get("limitations"), "probe.limitations", allow_none=True)
+
+        req = probe.get("requested")
+        if not isinstance(req, dict):
+            raise DiscoveryError("probe.requested must be an object.")
+        _require_keys(req, _TLS_EXT_REQ_KEYS, "probe.requested")
+        _require_str(req.get("protocol_version"), "probe.requested.protocol_version", allow_none=True)
+        _require_str(req.get("cipher_suite"), "probe.requested.cipher_suite", allow_none=True)
+
+        neg = probe.get("negotiated")
+        if neg is not None:
+            if not isinstance(neg, dict):
+                raise DiscoveryError("probe.negotiated must be an object.")
+            _require_keys(neg, _TLS_EXT_NEG_KEYS, "probe.negotiated")
+            _require_str(neg.get("protocol_version"), "probe.negotiated.protocol_version", allow_none=True)
+            _require_str(neg.get("cipher_suite"), "probe.negotiated.cipher_suite", allow_none=True)
+            _require_int(neg.get("reported_cipher_secret_bits"), "probe.negotiated.reported_cipher_secret_bits", allow_none=True)
+            _require_str(neg.get("key_exchange_group"), "probe.negotiated.key_exchange_group", allow_none=True)
+
+        if outcome == "supported_verified":
+            if probe.get("certificate") is None or neg is None or not neg.get("protocol_version") or not neg.get("cipher_suite"):
+                raise DiscoveryError("supported_verified probe must include certificate and negotiated evidence.")
+            if pkind == "tls12_cipher":
+                if neg.get("protocol_version") != "TLSv1.2" or neg.get("cipher_suite") != req.get("cipher_suite"):
+                    raise DiscoveryError("supported_verified TLS 1.2 cipher probe does not match requested cipher.")
+
+        if probe.get("certificate") is not None:
+            _validate_certificate_dict(probe["certificate"], "probe.certificate")
+
+        chain = probe.get("chain_certificates")
+        if chain is not None:
+            if not isinstance(chain, list) or len(chain) > MAX_CHAIN_CERTS:
+                raise DiscoveryError("chain_certificates exceeded safety bound.")
+            for member in chain:
+                if not isinstance(member, dict):
+                    raise DiscoveryError("chain member must be an object.")
+                _require_keys(member, _TLS_EXT_CHAIN_MEMBER_KEYS, "chain_certificates[]")
+                pos = _require_int(member.get("chain_position"), "chain_member.chain_position")
+                if pos is None or pos < 0:
+                    raise DiscoveryError("Invalid chain_member.chain_position.")
+                prov = _require_str(member.get("provenance"), "chain_member.provenance")
+                if prov not in _VALID_CHAIN_PROVENANCES:
+                    raise DiscoveryError("Invalid chain_member.provenance.")
+                _require_str(member.get("usage_role"), "chain_member.usage_role")
+                _validate_certificate_dict(member.get("certificate"), "chain_member.certificate")
+
+        pfindings = probe.get("findings")
+        if pfindings is not None:
+            if not isinstance(pfindings, list) or len(pfindings) > MAX_COLLECTION_ITEMS:
+                raise DiscoveryError("probe.findings must be a bounded list.")
+            for item in pfindings:
+                if not isinstance(item, dict):
+                    raise DiscoveryError("finding entry must be a JSON object.")
+                _require_keys(item, _FINDING_KEYS, "finding")
+                _require_str(item.get("rule_id"), "finding.rule_id")
+                _require_str(item.get("severity"), "finding.severity")
+                _require_str(item.get("detail"), "finding.detail")
+
+    return record
+
+
 def validate_snapshot_record(record: dict[str, Any]) -> dict[str, Any]:
     """Validate a collector record dict against strict semantic & schema rules."""
     if not isinstance(record, dict):
@@ -463,10 +693,13 @@ def validate_snapshot_record(record: dict[str, Any]) -> dict[str, Any]:
             return record
         raise DiscoveryError("Missing or unsupported schema_version.")
 
-    _require_keys(record, _TOP_LEVEL_KEYS, "snapshot")
     schema = _require_str(record.get("schema_version"), "schema_version")
+    if schema == TLS_EXTENDED_SCHEMA_VERSION:
+        return _validate_tls_extended_record(record)
     if schema not in SUPPORTED_INPUT_SCHEMAS:
         raise DiscoveryError("Unsupported snapshot schema_version.")
+
+    _require_keys(record, _TOP_LEVEL_KEYS, "snapshot")
 
     _require_str(record.get("tool_version"), "tool_version", allow_none=True)
     _require_str(record.get("rules_version"), "rules_version", allow_none=True)
@@ -888,6 +1121,8 @@ class InventoryBuilder:
 
         if "schema_version" not in record:
             obs_id = self._ingest_legacy_error(batch, record, ingestion_method)
+        elif record.get("schema_version") == TLS_EXTENDED_SCHEMA_VERSION:
+            obs_id = self._ingest_tls_extended(batch, record, ingestion_method, trusted_runtime)
         else:
             source_type = record["source"]["type"]
             if source_type == "public_certificate_file":
@@ -1189,6 +1424,192 @@ class InventoryBuilder:
             )
         return obs_id
 
+    def _ingest_tls_extended(
+        self,
+        batch: _StagingBatch,
+        record: dict[str, Any],
+        ingestion_method: str,
+        trusted_runtime: bool,
+    ) -> str:
+        source_raw = record["source"]
+        src_core = {
+            "source_type": "tls_endpoint",
+            "host": source_raw["host"],
+            "port": source_raw["port"],
+            "source_label": None,
+        }
+        src_id = deterministic_id("source", src_core)
+        batch.add_source(src_id, {"source_id": src_id, **src_core})
+
+        first_obs_id = ""
+        for probe in record["probes"]:
+            cert_raw = probe.get("certificate")
+            neg = probe.get("negotiated")
+            req = probe.get("requested") or {}
+            pkind = probe["probe_kind"]
+            outcome = probe["outcome"]
+            pstatus = probe["status"]
+            completeness = probe.get("observation_completeness") or _default_completeness(
+                pstatus, "leaf_and_negotiated_tls"
+            )
+            reported_peer_validation = probe.get("peer_validation")
+            reported_server_verified = reported_peer_validation == "verified_by_runtime"
+
+            if trusted_runtime and reported_server_verified and outcome == "supported_verified":
+                ver_status = "verified_by_runtime"
+                ver_context = "tls_server_identity_verification"
+            elif reported_peer_validation is not None or cert_raw is not None or neg is not None:
+                ver_status = "imported_claim_unverified"
+                ver_context = "imported_collector_claim"
+            else:
+                ver_status = "unknown"
+                ver_context = "imported_collector_claim"
+
+            obs_core = {
+                "source_id": src_id,
+                "collector": "tls_extended",
+                "originating_collector": "tls_endpoint",
+                "ingestion_method": ingestion_method,
+                "observed_at": probe.get("observed_at"),
+                "status": pstatus,
+                "observation_completeness": completeness,
+                "independently_verified": False,
+                "authenticated": False,
+                "reported_peer_validation": reported_peer_validation,
+                "reported_server_identity_verified": reported_server_verified,
+                "reported_client_authenticated": False,
+                "verification_status": ver_status,
+                "verification_context": ver_context,
+                "confidence": "observed" if outcome == "supported_verified" else "unknown",
+                "pqc_public_key_signal": cert_raw.get("pqc_public_key_signal", "unknown") if cert_raw else None,
+                "connected_address": probe.get("connected_address"),
+                "raw_banner": None,
+                "rules_version": record.get("rules_version"),
+                "source_schema_version": TLS_EXTENDED_SCHEMA_VERSION,
+                "evidence_summary": {
+                    "probe_id": probe.get("probe_id"),
+                    "probe_kind": pkind,
+                    "probe_outcome": outcome,
+                    "requested": req,
+                    "negotiated": neg,
+                    "chain_status": probe.get("chain_status"),
+                    "pqc_key_establishment_signal": probe.get("pqc_key_establishment_signal", "unknown"),
+                },
+                "limitations": list(probe.get("limitations") or []),
+            }
+            obs_id = deterministic_id("observation", obs_core)
+            batch.add_observation(obs_id, {"observation_id": obs_id, **obs_core})
+            if not first_obs_id:
+                first_obs_id = obs_id
+            self._add_relationship(batch, obs_id, "observed_by", src_id, obs_id)
+
+            primary_target_type = "observation"
+            primary_target_id = obs_id
+
+            if cert_raw:
+                leaf_asset_id = self._add_certificate_asset(batch, cert_raw)
+                self._add_relationship(
+                    batch,
+                    src_id,
+                    "presents_certificate",
+                    leaf_asset_id,
+                    obs_id,
+                    context={
+                        "usage_role": "tls_server_leaf_certificate",
+                        "chain_position": 0,
+                        "chain_provenance": "peer_leaf_presented",
+                        "verification_status": ver_status,
+                        "verification_context": ver_context,
+                        "reported_server_identity_verified": reported_server_verified,
+                        "reported_client_authenticated": False,
+                        "pqc_public_key_signal": cert_raw.get("pqc_public_key_signal", "unknown"),
+                    },
+                )
+                primary_target_type = "asset"
+                primary_target_id = leaf_asset_id
+
+            # Record non-leaf chain members with explicit runtime-validated provenance
+            # (never mislabeled as presented/deployed by the server).
+            for member in probe.get("chain_certificates") or []:
+                pos = member["chain_position"]
+                mcert = member["certificate"]
+                if pos == 0:
+                    continue
+                chain_asset_id = self._add_certificate_asset(batch, mcert)
+                self._add_relationship(
+                    batch,
+                    src_id,
+                    "validates_chain_member",
+                    chain_asset_id,
+                    obs_id,
+                    context={
+                        "usage_role": "runtime_validated_chain_certificate",
+                        "chain_position": pos,
+                        "chain_provenance": "runtime_validated_chain_member",
+                        "verification_status": ver_status,
+                        "verification_context": ver_context,
+                        "pqc_public_key_signal": mcert.get("pqc_public_key_signal", "unknown"),
+                    },
+                )
+
+            cap_ids_by_name: dict[str, list[str]] = {}
+            if neg and neg.get("protocol_version"):
+                proto_core = {
+                    "asset_type": "protocol",
+                    "protocol": "TLS",
+                    "protocol_version": neg["protocol_version"],
+                }
+                proto_id = deterministic_id("asset_proto", proto_core)
+                batch.add_asset(proto_id, {"asset_id": proto_id, **proto_core})
+                self._add_relationship(
+                    batch,
+                    src_id,
+                    "negotiates_protocol",
+                    proto_id,
+                    obs_id,
+                    context={
+                        "verification_status": ver_status,
+                        "verification_context": ver_context,
+                    },
+                )
+
+            if neg and neg.get("cipher_suite") and outcome == "supported_verified":
+                cap_state = "negotiated" if pkind == "baseline" else "probed_supported"
+                rel_name = "negotiates_capability" if pkind == "baseline" else "supports_probed_capability"
+                cap_ver = "verified_negotiated" if (trusted_runtime and reported_server_verified) else "imported_claim_unverified"
+                cap_core = {
+                    "kind": "algorithm",
+                    "name": neg["cipher_suite"],
+                    "protocol": "TLS",
+                    "role": "cipher_suite",
+                    "direction": "bidirectional",
+                    "capability_state": cap_state,
+                    "verification_status": cap_ver,
+                    "classification": "unknown",
+                    "pqc_classification": "unknown",
+                    "rules_version": record.get("rules_version"),
+                }
+                cap_id = deterministic_id("capability", cap_core)
+                batch.add_capability(cap_id, {"capability_id": cap_id, **cap_core})
+                cap_ids_by_name.setdefault(neg["cipher_suite"], []).append(cap_id)
+                self._add_relationship(
+                    batch,
+                    src_id,
+                    rel_name,
+                    cap_id,
+                    obs_id,
+                    context={
+                        "verification_status": cap_ver,
+                        "verification_context": ver_context,
+                    },
+                )
+
+            for finding in probe.get("findings") or []:
+                self._add_finding(
+                    batch, finding, obs_id, primary_target_type, primary_target_id, cap_ids_by_name, ver_status
+                )
+        return first_obs_id
+
     def _ingest_ssh(
         self,
         batch: _StagingBatch,
@@ -1436,7 +1857,7 @@ def verify_referential_integrity(inventory: dict[str, Any]) -> None:
 
         if relation == "observed_by":
             ok = fid == obs_id and tid == obs["source_id"]
-        elif relation == "presents_certificate":
+        elif relation in {"presents_certificate", "validates_chain_member"}:
             ok = (
                 fid == obs["source_id"]
                 and tid in assets_by_id
@@ -1448,7 +1869,12 @@ def verify_referential_integrity(inventory: dict[str, Any]) -> None:
                 and tid in assets_by_id
                 and assets_by_id[tid].get("asset_type") == "protocol"
             )
-        elif relation in {"advertises_capability", "negotiates_capability", "advertises_protocol_signal"}:
+        elif relation in {
+            "advertises_capability",
+            "negotiates_capability",
+            "supports_probed_capability",
+            "advertises_protocol_signal",
+        }:
             ok = fid == obs["source_id"] and tid in caps_by_id
         elif relation == "applies_to":
             if fid not in fnds_by_id:
@@ -1666,6 +2092,14 @@ def export_inventory(inventory: dict[str, Any], profile: str = "local") -> dict[
                 safe_ctx["pqc_public_key_signal"] = _allow_value(
                     ctx["pqc_public_key_signal"], _VALID_PQC_SIGNALS, "unknown"
                 )
+            if "chain_provenance" in ctx:
+                val = _allow_value(ctx["chain_provenance"], _VALID_CHAIN_PROVENANCES, None)
+                if val is not None:
+                    safe_ctx["chain_provenance"] = val
+            if "chain_position" in ctx:
+                pos = ctx["chain_position"]
+                if isinstance(pos, int) and not isinstance(pos, bool) and 0 <= pos <= MAX_CHAIN_CERTS:
+                    safe_ctx["chain_position"] = pos
         rec: dict[str, Any] = {
             "relationship_id": rand_id(rel["relationship_id"], "relationship"),
             "from_id": id_map[rel["from_id"]],

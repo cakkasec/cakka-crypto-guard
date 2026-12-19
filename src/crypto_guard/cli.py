@@ -9,6 +9,7 @@ from . import __version__
 from .core import DiscoveryError, inspect_file, inspect_tls
 from .inventory import import_snapshot_files
 from .ssh import DEFAULT_SSH_PORT, DEFAULT_TIMEOUT_SECONDS, inspect_ssh
+from .tls_extended import DEFAULT_TLS_PORT, inspect_tls_extended
 
 
 def main(argv=None):
@@ -22,6 +23,20 @@ def main(argv=None):
     tls_cmd.add_argument("--port", type=int, default=443)
     tls_cmd.add_argument("--authorized", action="store_true", required=True,
                          help="Confirm explicit permission to connect to the target.")
+    tlsext_cmd = commands.add_parser(
+        "tls-extended",
+        help="Extended verified TLS discovery with bounded optional TLS 1.2/1.3 probes.",
+    )
+    tlsext_cmd.add_argument("host")
+    tlsext_cmd.add_argument("--port", type=int, default=DEFAULT_TLS_PORT)
+    tlsext_cmd.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS,
+                            help="Shared observation deadline in seconds (0.5-30.0).")
+    tlsext_cmd.add_argument("--probe-versions", action="store_true",
+                            help="Run bounded verified probes for TLS 1.3 and TLS 1.2.")
+    tlsext_cmd.add_argument("--probe-ciphers", action="store_true",
+                            help="Run bounded verified probes for allowlisted TLS 1.2 ciphers.")
+    tlsext_cmd.add_argument("--authorized", action="store_true", required=True,
+                            help="Confirm explicit permission to connect to the target.")
     ssh_cmd = commands.add_parser(
         "ssh",
         help="Observe advertised SSH-2 transport metadata on one explicitly authorised endpoint (Stage 1).",
@@ -53,6 +68,14 @@ def main(argv=None):
             result = inspect_file(args.path)
         elif args.command == "tls":
             result = inspect_tls(args.host, args.port)
+        elif args.command == "tls-extended":
+            result = inspect_tls_extended(
+                args.host,
+                args.port,
+                timeout=args.timeout,
+                probe_versions=args.probe_versions,
+                probe_ciphers=args.probe_ciphers,
+            )
         elif args.command == "ssh":
             result = inspect_ssh(
                 args.host,
