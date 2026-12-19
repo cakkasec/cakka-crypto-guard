@@ -126,6 +126,96 @@ class LocalCertificatesFSTest(unittest.TestCase):
             verify_referential_integrity(inv)
             self.assertFalse(inv["coverage_summary"]["organisation_inventory_complete"])
 
+    def test_bounded_incremental_scandir_stops_early_and_closes(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            for i in range(10):
+                (root / f"f{i}.txt").write_bytes(b"x")
+
+            real_scandir = os.scandir
+            state = {"yielded": 0, "closed": False}
+
+            class CountingScandir:
+                def __init__(self, fd):
+                    self._it = real_scandir(fd)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    state["closed"] = True
+                    return self._it.__exit__(*exc)
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    item = next(self._it)
+                    state["yielded"] += 1
+                    return item
+
+            with (
+                patch("crypto_guard.local_certificates.MAX_ENTRIES_EXAMINED", 3),
+                patch("crypto_guard.local_certificates.os.scandir", side_effect=CountingScandir),
+                patch("crypto_guard.local_certificates._detect_supported_platform", return_value="macos"),
+            ):
+                snap = discover_local_certificates(root)
+
+            self.assertEqual(snap["coverage"]["stop_reason"], "entry_limit")
+            self.assertEqual(snap["coverage"]["entries_examined"], 3)
+            self.assertEqual(state["yielded"], 3)
+            self.assertTrue(state["closed"])
+
+    def test_file_growth_between_stat_and_open_respects_byte_budget(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            p = root / "grow.pem"
+            p.write_bytes(self.pem)
+            with patch("crypto_guard.local_certificates.MAX_TOTAL_BYTES_READ", len(self.pem) - 10):
+                snap = discover_local_certificates(root)
+            self.assertEqual(snap["coverage"]["stop_reason"], "byte_limit")
+            self.assertLessEqual(snap["coverage"]["bytes_read"], len(self.pem) - 10)
+            self.assertEqual(snap["status"], "partial")
+            InventoryBuilder().add_record(snap)
+
+    def test_output_budget_omission_and_post_read_stat_failure_are_self_importable(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            (root / "valid.pem").write_bytes(self.pem)
+            # Case A: simulated output-budget omission.
+            with patch("crypto_guard.local_certificates.MAX_SERIALIZED_BYTES", 2048):
+                snap_out = discover_local_certificates(root)
+            self.assertEqual(snap_out["coverage"]["stop_reason"], "output_limit")
+            self.assertEqual(snap_out["coverage"]["outcome_counts"]["omitted_output_budget"], 1)
+            self.assertEqual(snap_out["coverage"]["certificate_occurrences"], 0)
+            self.assertEqual(snap_out["coverage"]["certificate_parse_attempts"], 1)
+            b1 = InventoryBuilder()
+            b1.add_record(snap_out)
+            verify_referential_integrity(b1.build())
+
+            # Case B: post-read parent stat fails (file disappeared right after read).
+            real_stat = os.stat
+            calls = {"n": 0}
+
+            def flaky_stat(path, *args, **kwargs):
+                if path == "valid.pem" and kwargs.get("dir_fd") is not None:
+                    calls["n"] += 1
+                    if calls["n"] >= 2:
+                        raise FileNotFoundError("vanished")
+                return real_stat(path, *args, **kwargs)
+
+            with (
+                patch("crypto_guard.local_certificates.os.stat", side_effect=flaky_stat),
+                patch("crypto_guard.local_certificates._detect_supported_platform", return_value="macos"),
+            ):
+                snap_vanished = discover_local_certificates(root)
+            self.assertEqual(snap_vanished["status"], "partial")
+            self.assertEqual(snap_vanished["coverage"]["outcome_counts"]["changed_during_read"], 1)
+            self.assertEqual(snap_vanished["coverage"]["bytes_read"], len(self.pem))
+            b2 = InventoryBuilder()
+            b2.add_record(snap_vanished)
+            verify_referential_integrity(b2.build())
+
 
 if __name__ == "__main__":
     unittest.main()

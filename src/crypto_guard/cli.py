@@ -67,7 +67,7 @@ def main(argv=None):
         "certificates-local",
         help="Bounded read-only public certificate directory discovery (Linux/macOS only, Phase 1C-A1).",
     )
-    local_cmd.add_argument("directory", type=Path)
+    local_cmd.add_argument("directory", type=str)
     local_cmd.add_argument("--authorized", action="store_true", required=True,
                            help="Confirm explicit permission to read the selected directory.")
     local_cmd.add_argument("--confirm-local", action="store_true", required=True,

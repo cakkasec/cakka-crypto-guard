@@ -852,12 +852,73 @@ _LC_OCC_KEYS = frozenset({"certificate", "findings"})
 _LC_FINDING_KEYS = frozenset({"rule_id", "severity", "detail"})
 
 
+_VERSION_TOKEN_RE = re.compile(r"^[A-Za-z0-9._+-]{1,32}$")
+_OID_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)+$")
+_SIG_HASH_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
+
+
+def _require_exact_keys(obj: dict[str, Any], expected: frozenset[str], label: str) -> None:
+    keys = set(obj.keys())
+    if keys != expected:
+        raise DiscoveryError(f"Missing or unexpected field(s) in {label}.")
+
+
+def _require_utc_timestamp(value: Any, label: str) -> str:
+    if not isinstance(value, str) or len(value) > 40 or not value.isascii():
+        raise DiscoveryError(f"Invalid UTC timestamp for {label}.")
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        raise DiscoveryError(f"Invalid UTC timestamp for {label}.") from None
+    offset = dt.utcoffset()
+    if offset is None or offset.total_seconds() != 0:
+        raise DiscoveryError(f"Timestamp for {label} must include explicit UTC offset.")
+    return value
+
+
+def _validate_lc_certificate_dict(cert: Any, label: str) -> None:
+    if not isinstance(cert, dict):
+        raise DiscoveryError(f"{label} must be a JSON object.")
+    _require_exact_keys(cert, _CERT_KEYS, label)
+    fp = _require_str(cert.get("fingerprint_sha256"), f"{label}.fingerprint_sha256")
+    if fp is None or not _HEX64_RE.fullmatch(fp):
+        raise DiscoveryError(f"Invalid {label} SHA-256 fingerprint.")
+    nb = _require_utc_timestamp(cert.get("not_before"), f"{label}.not_before")
+    na = _require_utc_timestamp(cert.get("not_after"), f"{label}.not_after")
+    if datetime.fromisoformat(na) < datetime.fromisoformat(nb):
+        raise DiscoveryError(f"{label}.not_after must not precede not_before.")
+    family = _require_str(cert.get("public_key_family"), f"{label}.public_key_family")
+    if family not in _VALID_PUBLIC_KEY_FAMILIES:
+        raise DiscoveryError(f"Invalid {label}.public_key_family.")
+    bits = _require_int(cert.get("public_key_bits"), f"{label}.public_key_bits", allow_none=True)
+    if family in {"Ed25519", "Ed448"}:
+        if bits is not None:
+            raise DiscoveryError(f"{label}.public_key_bits must be null for {family}.")
+    elif family in {"RSA", "EC", "DSA"}:
+        if bits is None or not 1 <= bits <= MAX_KEY_BITS:
+            raise DiscoveryError(f"Invalid {label}.public_key_bits for {family}.")
+    elif bits is not None and not 1 <= bits <= MAX_KEY_BITS:
+        raise DiscoveryError(f"Invalid {label}.public_key_bits.")
+    oid = _require_str(cert.get("signature_algorithm_oid"), f"{label}.signature_algorithm_oid")
+    if oid is None or len(oid) > 128 or not _OID_RE.fullmatch(oid):
+        raise DiscoveryError(f"Invalid {label}.signature_algorithm_oid.")
+    sig_hash = _require_str(cert.get("signature_hash"), f"{label}.signature_hash", allow_none=True)
+    if sig_hash is not None and not _SIG_HASH_RE.fullmatch(sig_hash):
+        raise DiscoveryError(f"Invalid {label}.signature_hash.")
+    pqc = _require_str(cert.get("pqc_public_key_signal"), f"{label}.pqc_public_key_signal")
+    expected_pqc = "classical_quantum_vulnerable" if family != "unknown" else "unknown"
+    if pqc != expected_pqc:
+        raise DiscoveryError(f"Inconsistent {label}.pqc_public_key_signal for key family.")
+
+
 def _validate_local_certificates_record(record: dict[str, Any]) -> dict[str, Any]:
-    _require_keys(record, _LC_TOP_KEYS, "local_certificates_snapshot")
+    _require_exact_keys(record, _LC_TOP_KEYS, "local_certificates_snapshot")
     if len(_serialize_snapshot(record)) > MAX_SERIALIZED_BYTES:
         raise DiscoveryError("0.2-local-certificates snapshot exceeds serialized size limit.")
-    _require_str(record.get("tool_version"), "tool_version")
-    _require_iso_timestamp(record.get("observed_at"), "observed_at")
+    tool_version = _require_str(record.get("tool_version"), "tool_version")
+    if tool_version is None or not _VERSION_TOKEN_RE.fullmatch(tool_version):
+        raise DiscoveryError("Invalid tool_version token.")
+    _require_utc_timestamp(record.get("observed_at"), "observed_at")
     status = _require_str(record.get("status"), "status")
     completeness = _require_str(record.get("observation_completeness"), "observation_completeness")
     if status not in {"observed", "partial", "error"}:
@@ -870,19 +931,20 @@ def _validate_local_certificates_record(record: dict[str, Any]) -> dict[str, Any
     source = record.get("source")
     if not isinstance(source, dict):
         raise DiscoveryError("source must be an object.")
-    _require_keys(source, _LC_SOURCE_KEYS, "source")
-    if source.get("type") != "local_certificate_directory":
+    _require_exact_keys(source, _LC_SOURCE_KEYS, "source")
+    if _require_str(source.get("type"), "source.type") != "local_certificate_directory":
         raise DiscoveryError("source.type must be local_certificate_directory.")
     scan_id = _require_str(source.get("scan_id"), "source.scan_id")
     if scan_id is None or not _HEX32_RE.fullmatch(scan_id):
         raise DiscoveryError("source.scan_id must be 32 lowercase hex characters.")
-    if source.get("platform") not in {"linux", "macos"}:
+    platform_val = _require_str(source.get("platform"), "source.platform")
+    if platform_val not in {"linux", "macos"}:
         raise DiscoveryError("source.platform must be linux or macos in Phase 1C-A1.")
 
     scope = record.get("scope")
     if not isinstance(scope, dict):
         raise DiscoveryError("scope must be an object.")
-    _require_keys(scope, _LC_SCOPE_KEYS, "scope")
+    _require_exact_keys(scope, _LC_SCOPE_KEYS, "scope")
     recursive = _require_bool(scope.get("recursive"), "scope.recursive")
     _require_bool(scope.get("include_paths"), "scope.include_paths")
     if scope.get("local_confirmed") is not True:
@@ -891,7 +953,7 @@ def _validate_local_certificates_record(record: dict[str, Any]) -> dict[str, Any
     cov = record.get("coverage")
     if not isinstance(cov, dict):
         raise DiscoveryError("coverage must be an object.")
-    _require_keys(cov, _LC_COVERAGE_KEYS, "coverage")
+    _require_exact_keys(cov, _LC_COVERAGE_KEYS, "coverage")
     stop_reason = _require_str(cov.get("stop_reason"), "coverage.stop_reason")
     if stop_reason not in STOP_REASONS:
         raise DiscoveryError("Invalid coverage.stop_reason.")
@@ -932,7 +994,7 @@ def _validate_local_certificates_record(record: dict[str, Any]) -> dict[str, Any
     for idx, entry in enumerate(entries, start=1):
         if not isinstance(entry, dict):
             raise DiscoveryError("entry must be an object.")
-        _require_keys(entry, _LC_ENTRY_KEYS, "entry")
+        _require_exact_keys(entry, _LC_ENTRY_KEYS, "entry")
         eid = _require_int(entry.get("entry_id"), "entry.entry_id")
         if eid != idx:
             raise DiscoveryError("entry.entry_id must be consecutive starting at 1.")
@@ -973,14 +1035,19 @@ def _validate_local_certificates_record(record: dict[str, Any]) -> dict[str, Any
         elif certs:
             raise DiscoveryError("Non-observed entry must not contain certificate evidence.")
 
-        if outcome in INTENTIONAL_EXCLUSIONS and (ebytes != 0 or eparses != 0):
+        if outcome in {"directory_opened", "directory_enumeration_failed"}:
+            if open_att or ebytes != 0 or eparses != 0:
+                raise DiscoveryError("Directory entry must not report file open, read, or parse work.")
+        elif outcome in INTENTIONAL_EXCLUSIONS and (ebytes != 0 or eparses != 0):
             raise DiscoveryError("Excluded entry must not report bytes read or parse attempts.")
+        elif outcome == "omitted_output_budget" and rel_path is not None:
+            raise DiscoveryError("omitted_output_budget entry must not include relative_path.")
 
         for occ in certs:
             if not isinstance(occ, dict):
                 raise DiscoveryError("certificate occurrence must be an object.")
-            _require_keys(occ, _LC_OCC_KEYS, "certificate_occurrence")
-            _validate_certificate_dict(occ.get("certificate"), "occurrence.certificate")
+            _require_exact_keys(occ, _LC_OCC_KEYS, "certificate_occurrence")
+            _validate_lc_certificate_dict(occ.get("certificate"), "occurrence.certificate")
             fnds = occ.get("findings")
             if not isinstance(fnds, list) or len(fnds) > len(FIXED_CERT_FINDINGS):
                 raise DiscoveryError("occurrence.findings must be a bounded list.")
@@ -988,7 +1055,7 @@ def _validate_local_certificates_record(record: dict[str, Any]) -> dict[str, Any
             for fnd in fnds:
                 if not isinstance(fnd, dict):
                     raise DiscoveryError("occurrence finding must be an object.")
-                _require_keys(fnd, _LC_FINDING_KEYS, "occurrence.finding")
+                _require_exact_keys(fnd, _LC_FINDING_KEYS, "occurrence.finding")
                 rid = _require_str(fnd.get("rule_id"), "finding.rule_id")
                 sev = _require_str(fnd.get("severity"), "finding.severity")
                 det = _require_str(fnd.get("detail"), "finding.detail")
@@ -2396,6 +2463,10 @@ def verify_referential_integrity(inventory: dict[str, Any]) -> None:
         elif ttype not in {"asset", "capability", "observation"}:
             raise DiscoveryError("Referential integrity error: invalid finding target_type.")
 
+    contains_edge_counts: dict[str, int] = {
+        oid: 0 for oid, o in obs_by_id.items() if o.get("collector") == "local_certificates"
+    }
+
     for rel in inventory["relationships"]:
         obs_id = rel["observation_id"]
         if obs_id not in obs_by_id:
@@ -2408,6 +2479,7 @@ def verify_referential_integrity(inventory: dict[str, Any]) -> None:
             ok = fid == obs_id and tid == obs["source_id"]
         elif relation == "contains_public_certificate":
             src = sources_by_id.get(obs["source_id"])
+            ctx = rel.get("context") or {}
             ok = (
                 src is not None
                 and src.get("source_type") == "local_certificate_directory"
@@ -2416,7 +2488,12 @@ def verify_referential_integrity(inventory: dict[str, Any]) -> None:
                 and assets_by_id[tid].get("asset_type") == "certificate"
                 and obs.get("collector") == "local_certificates"
                 and obs.get("certificate_asset_id") == tid
+                and ctx.get("usage_role") == "public_certificate_metadata"
+                and ctx.get("verification_status") == obs.get("verification_status")
+                and ctx.get("verification_context") == obs.get("verification_context")
             )
+            if ok:
+                contains_edge_counts[obs_id] += 1
         elif relation in {"presents_certificate", "validates_chain_member"}:
             ok = (
                 fid == obs["source_id"]
@@ -2449,6 +2526,15 @@ def verify_referential_integrity(inventory: dict[str, Any]) -> None:
 
         if not ok:
             raise DiscoveryError("Referential integrity error: relationship provenance mismatch.")
+
+    # Require exactly one contains_public_certificate edge per successful local
+    # certificate occurrence, and zero for scan summaries and failures.
+    for obs_id, count in contains_edge_counts.items():
+        expected = 1 if obs_by_id[obs_id].get("certificate_asset_id") is not None else 0
+        if count != expected:
+            raise DiscoveryError(
+                "Referential integrity error: contains_public_certificate edge count mismatch."
+            )
 
 
 def _allow_value(value: Any, allowed: frozenset[str], fallback: str | None) -> str | None:

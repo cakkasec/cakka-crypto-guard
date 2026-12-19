@@ -236,6 +236,82 @@ class LocalCertificatesTest(unittest.TestCase):
         with self.assertRaises(DiscoveryError):
             verify_referential_integrity(inv_bad)
 
+    def test_strict_validation_types_required_keys_and_edge_removal(self):
+        # 1. Malformed platform list must raise DiscoveryError, never TypeError.
+        r = sample_local_snapshot()
+        r["source"]["platform"] = []
+        with self.assertRaises(DiscoveryError):
+            InventoryBuilder().add_record(r)
+
+        # 2. Missing required field rejected.
+        r2 = sample_local_snapshot()
+        del r2["scope"]["local_confirmed"]
+        with self.assertRaises(DiscoveryError):
+            InventoryBuilder().add_record(r2)
+
+        # 3. Arbitrary public_key_family rejected.
+        r3 = sample_local_snapshot()
+        r3["entries"][0]["certificates"][0]["certificate"]["public_key_family"] = "FAKE"
+        with self.assertRaises(DiscoveryError):
+            InventoryBuilder().add_record(r3)
+
+        # 4. directory_opened claiming file open/read/parse work rejected.
+        r4 = sample_local_snapshot()
+        r4["entries"][0].update({
+            "outcome": "directory_opened",
+            "candidate_open_attempted": True,
+            "bytes_read": 10,
+            "certificate_parse_attempts": 1,
+            "certificates": [],
+        })
+        r4["coverage"]["outcome_counts"]["observed"] = 0
+        r4["coverage"]["outcome_counts"]["directory_opened"] = 1
+        r4["coverage"]["bytes_read"] = 10
+        r4["coverage"]["certificate_occurrences"] = 0
+        with self.assertRaises(DiscoveryError):
+            InventoryBuilder().add_record(r4)
+
+        # 5. Non-UTC timestamp rejected; not_after < not_before rejected.
+        r5 = sample_local_snapshot()
+        r5["observed_at"] = "2026-12-19T12:00:00"
+        with self.assertRaises(DiscoveryError):
+            InventoryBuilder().add_record(r5)
+
+        r6 = sample_local_snapshot()
+        r6["entries"][0]["certificates"][0]["certificate"]["not_before"] = "2029-01-01T00:00:00+00:00"
+        with self.assertRaises(DiscoveryError):
+            InventoryBuilder().add_record(r6)
+
+        # 6. Removing required contains_public_certificate edge fails integrity (local & shareable).
+        b_ok = InventoryBuilder()
+        b_ok.add_record(sample_local_snapshot())
+        inv_ok = b_ok.build()
+        for graph in (inv_ok, export_inventory(inv_ok, profile="shareable")):
+            missing_edge = copy.deepcopy(graph)
+            missing_edge["relationships"] = [
+                rel for rel in missing_edge["relationships"] if rel["relation"] != "contains_public_certificate"
+            ]
+            with self.assertRaises(DiscoveryError):
+                verify_referential_integrity(missing_edge)
+
+    def test_root_directory_restrictions(self):
+        from crypto_guard.local_certificates import _validate_raw_root_path
+
+        for bad in (
+            "",
+            "relative/path",
+            "./certs",
+            "/tmp/./certs",
+            "/tmp/../certs",
+            "//network/share",
+            "/tmp/" + "a" * 4100,
+            "/" + "/".join(f"d{i}" for i in range(35)),
+            "/tmp/a\x00b",
+        ):
+            with self.assertRaises(DiscoveryError):
+                _validate_raw_root_path(bad)
+        self.assertEqual(_validate_raw_root_path("/tmp/certs/"), ["tmp", "certs"])
+
 
 if __name__ == "__main__":
     unittest.main()

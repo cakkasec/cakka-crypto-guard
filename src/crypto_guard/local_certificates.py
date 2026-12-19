@@ -107,11 +107,13 @@ _PEM_BLOCK_RE = re.compile(
 _OID_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)+$")
 _SIG_HASH_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
 _VALID_KEY_FAMILIES = frozenset({"RSA", "EC", "DSA", "Ed25519", "Ed448", "unknown"})
+MAX_ROOT_PATH_BYTES = 4096
+MAX_ROOT_PATH_COMPONENTS = 32
 _OUTPUT_RESERVE_BYTES = 4096
 
 
 def _detect_supported_platform() -> str:
-    if sys.platform.startswith("linux"):
+    if sys.platform == "linux":
         plat = "linux"
     elif sys.platform == "darwin":
         plat = "macos"
@@ -126,6 +128,7 @@ def _detect_supported_platform() -> str:
     if (
         os.open not in os.supports_dir_fd
         or os.stat not in os.supports_dir_fd
+        or os.stat not in os.supports_follow_symlinks
         or os.scandir not in os.supports_fd
     ):
         raise DiscoveryError("Runtime lacks required directory-relative filesystem primitives.")
@@ -213,7 +216,8 @@ def _parse_single_cert_blob(blob: bytes, is_pem: bool) -> x509.Certificate:
 
 
 def _validate_cert_metadata_subset(cert_info: dict[str, Any]) -> bool:
-    if cert_info.get("public_key_family") not in _VALID_KEY_FAMILIES:
+    family = cert_info.get("public_key_family")
+    if not isinstance(family, str) or family not in _VALID_KEY_FAMILIES:
         return False
     oid = cert_info.get("signature_algorithm_oid")
     if not isinstance(oid, str) or len(oid) > 128 or not _OID_RE.fullmatch(oid):
@@ -222,7 +226,27 @@ def _validate_cert_metadata_subset(cert_info: dict[str, Any]) -> bool:
     if sig_hash is not None and (not isinstance(sig_hash, str) or not _SIG_HASH_RE.fullmatch(sig_hash)):
         return False
     bits = cert_info.get("public_key_bits")
-    if bits is not None and (isinstance(bits, bool) or not isinstance(bits, int) or not 1 <= bits <= 65536):
+    if family in {"Ed25519", "Ed448"}:
+        if bits is not None:
+            return False
+    elif family in {"RSA", "EC", "DSA"}:
+        if isinstance(bits, bool) or not isinstance(bits, int) or not 1 <= bits <= 65536:
+            return False
+    elif bits is not None and (isinstance(bits, bool) or not isinstance(bits, int) or not 1 <= bits <= 65536):
+        return False
+    expected_pqc = "classical_quantum_vulnerable" if family != "unknown" else "unknown"
+    if cert_info.get("pqc_public_key_signal") != expected_pqc:
+        return False
+    nb = cert_info.get("not_before")
+    na = cert_info.get("not_after")
+    if not isinstance(nb, str) or not isinstance(na, str):
+        return False
+    try:
+        dt_nb = datetime.fromisoformat(nb)
+        dt_na = datetime.fromisoformat(na)
+    except ValueError:
+        return False
+    if dt_nb.tzinfo is None or dt_na.tzinfo is None or dt_na < dt_nb:
         return False
     return True
 
@@ -261,24 +285,45 @@ def _open_file_flags() -> int:
     )
 
 
-def _open_root_directory(directory: Path) -> tuple[int, os.stat_result]:
-    raw_path = str(directory)
+def _validate_raw_root_path(directory: str | Path) -> list[str]:
+    if isinstance(directory, Path):
+        raw_path = os.fspath(directory)
+    elif isinstance(directory, str):
+        raw_path = directory
+    else:
+        raise DiscoveryError("Invalid directory path.")
     if not raw_path or "\x00" in raw_path:
         raise DiscoveryError("Invalid directory path.")
-    # Anchor component-by-component from root (or cwd) using O_NOFOLLOW | O_DIRECTORY.
-    is_abs = directory.is_absolute()
-    parts = [p for p in directory.parts if p not in ("", "/")]
+    try:
+        encoded_len = len(raw_path.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise DiscoveryError("Invalid directory path encoding.") from None
+    if encoded_len > MAX_ROOT_PATH_BYTES:
+        raise DiscoveryError("Selected directory path exceeds maximum byte length.")
+    if not raw_path.startswith("/"):
+        raise DiscoveryError("Selected directory must be an absolute POSIX path.")
+    if raw_path.startswith("//"):
+        raise DiscoveryError("Ambiguous leading double slash in directory path is not permitted.")
+    raw_parts = raw_path.split("/")[1:]
+    if raw_parts and raw_parts[-1] == "":
+        raw_parts = raw_parts[:-1]
+    if len(raw_parts) > MAX_ROOT_PATH_COMPONENTS:
+        raise DiscoveryError("Selected directory path exceeds maximum component count.")
+    for part in raw_parts:
+        if not part or part in {".", ".."}:
+            raise DiscoveryError("Directory path must not contain empty, '.' or '..' components.")
+    return raw_parts
+
+
+def _open_root_directory(directory: str | Path) -> tuple[int, os.stat_result]:
+    parts = _validate_raw_root_path(directory)
     flags = _open_dir_flags()
     try:
-        current_fd = os.open("/" if is_abs else ".", flags)
+        current_fd = os.open("/", flags)
     except OSError:
         raise DiscoveryError("Could not open selected directory safely.") from None
     try:
         for part in parts:
-            if part == ".":
-                continue
-            if part == "..":
-                raise DiscoveryError("Parent directory traversal ('..') is not permitted.")
             try:
                 next_fd = os.open(part, flags, dir_fd=current_fd)
             except OSError:
@@ -299,7 +344,7 @@ def _empty_outcome_counts() -> dict[str, int]:
 
 
 def discover_local_certificates(
-    directory: Path,
+    directory: str | Path,
     *,
     recursive: bool = False,
     include_paths: bool = False,
@@ -354,13 +399,16 @@ def discover_local_certificates(
             "entries": entries,
         }
 
-    def add_entry(entry: dict[str, Any]) -> bool:
+    def set_stop(reason: str) -> None:
         nonlocal stop_reason
+        if stop_reason == "finished":
+            stop_reason = reason
+
+    def add_entry(entry: dict[str, Any]) -> bool:
         entries.append(entry)
         outcome_counts[entry["outcome"]] += 1
         serialized_len = len(_serialize_snapshot(make_snapshot("partial", "incomplete", "output_limit")))
         if serialized_len + _OUTPUT_RESERVE_BYTES > MAX_SERIALIZED_BYTES:
-            # Roll back full entry evidence and replace with minimal omitted_output_budget record.
             entries.pop()
             outcome_counts[entry["outcome"]] -= 1
             minimal = {
@@ -375,85 +423,57 @@ def discover_local_certificates(
             }
             entries.append(minimal)
             outcome_counts["omitted_output_budget"] += 1
-            stop_reason = "output_limit"
+            set_stop("output_limit")
             return False
         return True
 
     def walk_dir(dir_fd: int, rel_prefix: tuple[str, ...], depth: int, dir_entry_ref: dict[str, Any] | None) -> None:
-        nonlocal stop_reason, total_open_attempts, total_bytes_read, total_parse_attempts, total_occurrences, next_entry_id
+        nonlocal total_open_attempts, total_bytes_read, total_parse_attempts, total_occurrences, next_entry_id
         try:
-            dir_names = sorted(item.name for item in os.scandir(dir_fd))
+            scandir_ctx = os.scandir(dir_fd)
         except OSError:
             if dir_entry_ref is None:
-                stop_reason = "root_enumeration_error"
+                set_stop("root_enumeration_error")
             else:
                 outcome_counts[dir_entry_ref["outcome"]] -= 1
                 dir_entry_ref["outcome"] = "directory_enumeration_failed"
                 outcome_counts["directory_enumeration_failed"] += 1
             return
 
-        for name in dir_names:
-            if stop_reason != "finished":
-                return
-            if time.monotonic() >= deadline:
-                stop_reason = "time_limit"
-                return
-            if len(entries) >= MAX_ENTRIES_EXAMINED:
-                stop_reason = "entry_limit"
-                return
+        with scandir_ctx as it:
+            while True:
+                if stop_reason != "finished":
+                    return
+                if time.monotonic() >= deadline:
+                    set_stop("time_limit")
+                    return
+                if len(entries) >= MAX_ENTRIES_EXAMINED:
+                    set_stop("entry_limit")
+                    return
+                try:
+                    item = next(it)
+                except StopIteration:
+                    return
+                except OSError:
+                    if dir_entry_ref is None:
+                        set_stop("root_enumeration_error")
+                    else:
+                        outcome_counts[dir_entry_ref["outcome"]] -= 1
+                        dir_entry_ref["outcome"] = "directory_enumeration_failed"
+                        outcome_counts["directory_enumeration_failed"] += 1
+                    return
+                name = item.name
 
-            entry_id = next_entry_id
-            next_entry_id += 1
-            rel_parts = rel_prefix + (name,)
-            rel_path = _safe_relative_path(rel_parts) if include_paths else None
+                entry_id = next_entry_id
+                next_entry_id += 1
+                rel_parts = rel_prefix + (name,)
+                rel_path = _safe_relative_path(rel_parts) if include_paths else None
 
-            if name.startswith("."):
-                add_entry({
-                    "entry_id": entry_id,
-                    "depth": depth,
-                    "outcome": "excluded_hidden",
-                    "relative_path": rel_path,
-                    "candidate_open_attempted": False,
-                    "bytes_read": 0,
-                    "certificate_parse_attempts": 0,
-                    "certificates": [],
-                })
-                continue
-
-            try:
-                pre_st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-            except OSError:
-                add_entry({
-                    "entry_id": entry_id,
-                    "depth": depth,
-                    "outcome": "inaccessible",
-                    "relative_path": rel_path,
-                    "candidate_open_attempted": False,
-                    "bytes_read": 0,
-                    "certificate_parse_attempts": 0,
-                    "certificates": [],
-                })
-                continue
-
-            if stat.S_ISLNK(pre_st.st_mode):
-                add_entry({
-                    "entry_id": entry_id,
-                    "depth": depth,
-                    "outcome": "excluded_symlink_or_reparse",
-                    "relative_path": rel_path,
-                    "candidate_open_attempted": False,
-                    "bytes_read": 0,
-                    "certificate_parse_attempts": 0,
-                    "certificates": [],
-                })
-                continue
-
-            if stat.S_ISDIR(pre_st.st_mode):
-                if not recursive:
+                if name.startswith("."):
                     add_entry({
                         "entry_id": entry_id,
                         "depth": depth,
-                        "outcome": "excluded_nonrecursive",
+                        "outcome": "excluded_hidden",
                         "relative_path": rel_path,
                         "candidate_open_attempted": False,
                         "bytes_read": 0,
@@ -461,11 +481,14 @@ def discover_local_certificates(
                         "certificates": [],
                     })
                     continue
-                if depth >= MAX_RECURSIVE_DEPTH:
+
+                try:
+                    pre_st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except OSError:
                     add_entry({
                         "entry_id": entry_id,
                         "depth": depth,
-                        "outcome": "excluded_depth",
+                        "outcome": "inaccessible",
                         "relative_path": rel_path,
                         "candidate_open_attempted": False,
                         "bytes_read": 0,
@@ -473,6 +496,130 @@ def discover_local_certificates(
                         "certificates": [],
                     })
                     continue
+
+                if stat.S_ISLNK(pre_st.st_mode):
+                    add_entry({
+                        "entry_id": entry_id,
+                        "depth": depth,
+                        "outcome": "excluded_symlink_or_reparse",
+                        "relative_path": rel_path,
+                        "candidate_open_attempted": False,
+                        "bytes_read": 0,
+                        "certificate_parse_attempts": 0,
+                        "certificates": [],
+                    })
+                    continue
+
+                if stat.S_ISDIR(pre_st.st_mode):
+                    if not recursive:
+                        add_entry({
+                            "entry_id": entry_id,
+                            "depth": depth,
+                            "outcome": "excluded_nonrecursive",
+                            "relative_path": rel_path,
+                            "candidate_open_attempted": False,
+                            "bytes_read": 0,
+                            "certificate_parse_attempts": 0,
+                            "certificates": [],
+                        })
+                        continue
+                    if depth >= MAX_RECURSIVE_DEPTH:
+                        add_entry({
+                            "entry_id": entry_id,
+                            "depth": depth,
+                            "outcome": "excluded_depth",
+                            "relative_path": rel_path,
+                            "candidate_open_attempted": False,
+                            "bytes_read": 0,
+                            "certificate_parse_attempts": 0,
+                            "certificates": [],
+                        })
+                        continue
+                    if pre_st.st_dev != root_dev:
+                        add_entry({
+                            "entry_id": entry_id,
+                            "depth": depth,
+                            "outcome": "excluded_cross_device",
+                            "relative_path": rel_path,
+                            "candidate_open_attempted": False,
+                            "bytes_read": 0,
+                            "certificate_parse_attempts": 0,
+                            "certificates": [],
+                        })
+                        continue
+                    try:
+                        sub_fd = os.open(name, _open_dir_flags(), dir_fd=dir_fd)
+                    except OSError as exc:
+                        outcome = "excluded_symlink_or_reparse" if exc.errno == errno.ELOOP else "inaccessible"
+                        add_entry({
+                            "entry_id": entry_id,
+                            "depth": depth,
+                            "outcome": outcome,
+                            "relative_path": rel_path,
+                            "candidate_open_attempted": False,
+                            "bytes_read": 0,
+                            "certificate_parse_attempts": 0,
+                            "certificates": [],
+                        })
+                        continue
+                    try:
+                        sub_st = os.fstat(sub_fd)
+                        if not stat.S_ISDIR(sub_st.st_mode) or sub_st.st_ino != pre_st.st_ino or sub_st.st_dev != pre_st.st_dev:
+                            add_entry({
+                                "entry_id": entry_id,
+                                "depth": depth,
+                                "outcome": "changed_during_read",
+                                "relative_path": rel_path,
+                                "candidate_open_attempted": False,
+                                "bytes_read": 0,
+                                "certificate_parse_attempts": 0,
+                                "certificates": [],
+                            })
+                            continue
+                        dir_key = (sub_st.st_dev, sub_st.st_ino)
+                        if dir_key in visited_dirs:
+                            add_entry({
+                                "entry_id": entry_id,
+                                "depth": depth,
+                                "outcome": "excluded_repeated_directory",
+                                "relative_path": rel_path,
+                                "candidate_open_attempted": False,
+                                "bytes_read": 0,
+                                "certificate_parse_attempts": 0,
+                                "certificates": [],
+                            })
+                            continue
+                        visited_dirs.add(dir_key)
+                        dir_rec = {
+                            "entry_id": entry_id,
+                            "depth": depth,
+                            "outcome": "directory_opened",
+                            "relative_path": rel_path,
+                            "candidate_open_attempted": False,
+                            "bytes_read": 0,
+                            "certificate_parse_attempts": 0,
+                            "certificates": [],
+                        }
+                        if not add_entry(dir_rec):
+                            return
+                        walk_dir(sub_fd, rel_parts, depth + 1, dir_rec)
+                    finally:
+                        os.close(sub_fd)
+                    continue
+
+                if not stat.S_ISREG(pre_st.st_mode):
+                    add_entry({
+                        "entry_id": entry_id,
+                        "depth": depth,
+                        "outcome": "excluded_special_file",
+                        "relative_path": rel_path,
+                        "candidate_open_attempted": False,
+                        "bytes_read": 0,
+                        "certificate_parse_attempts": 0,
+                        "certificates": [],
+                    })
+                    continue
+
                 if pre_st.st_dev != root_dev:
                     add_entry({
                         "entry_id": entry_id,
@@ -485,8 +632,80 @@ def discover_local_certificates(
                         "certificates": [],
                     })
                     continue
+
+                ext = Path(name).suffix.lower()
+                if ext not in CANDIDATE_EXTENSIONS:
+                    add_entry({
+                        "entry_id": entry_id,
+                        "depth": depth,
+                        "outcome": "excluded_extension",
+                        "relative_path": rel_path,
+                        "candidate_open_attempted": False,
+                        "bytes_read": 0,
+                        "certificate_parse_attempts": 0,
+                        "certificates": [],
+                    })
+                    continue
+
+                if pre_st.st_nlink > 1:
+                    add_entry({
+                        "entry_id": entry_id,
+                        "depth": depth,
+                        "outcome": "excluded_hardlink",
+                        "relative_path": rel_path,
+                        "candidate_open_attempted": False,
+                        "bytes_read": 0,
+                        "certificate_parse_attempts": 0,
+                        "certificates": [],
+                    })
+                    continue
+
+                if total_open_attempts >= MAX_CANDIDATE_OPEN_ATTEMPTS:
+                    add_entry({
+                        "entry_id": entry_id,
+                        "depth": depth,
+                        "outcome": "not_attempted_budget",
+                        "relative_path": rel_path,
+                        "candidate_open_attempted": False,
+                        "bytes_read": 0,
+                        "certificate_parse_attempts": 0,
+                        "certificates": [],
+                    })
+                    set_stop("file_limit")
+                    return
+
+                if pre_st.st_size > MAX_FILE_BYTES:
+                    add_entry({
+                        "entry_id": entry_id,
+                        "depth": depth,
+                        "outcome": "file_too_large",
+                        "relative_path": rel_path,
+                        "candidate_open_attempted": False,
+                        "bytes_read": 0,
+                        "certificate_parse_attempts": 0,
+                        "certificates": [],
+                    })
+                    continue
+
+                reserve_bytes = min(pre_st.st_size + 1, MAX_FILE_BYTES + 1)
+                if total_bytes_read + reserve_bytes > MAX_TOTAL_BYTES_READ:
+                    add_entry({
+                        "entry_id": entry_id,
+                        "depth": depth,
+                        "outcome": "not_attempted_budget",
+                        "relative_path": rel_path,
+                        "candidate_open_attempted": False,
+                        "bytes_read": 0,
+                        "certificate_parse_attempts": 0,
+                        "certificates": [],
+                    })
+                    set_stop("byte_limit")
+                    return
+
+                total_open_attempts += 1
+                file_fd: int | None = None
                 try:
-                    sub_fd = os.open(name, _open_dir_flags(), dir_fd=dir_fd)
+                    file_fd = os.open(name, _open_file_flags(), dir_fd=dir_fd)
                 except OSError as exc:
                     outcome = "excluded_symlink_or_reparse" if exc.errno == errno.ELOOP else "inaccessible"
                     add_entry({
@@ -494,245 +713,131 @@ def discover_local_certificates(
                         "depth": depth,
                         "outcome": outcome,
                         "relative_path": rel_path,
-                        "candidate_open_attempted": False,
+                        "candidate_open_attempted": True,
                         "bytes_read": 0,
                         "certificate_parse_attempts": 0,
                         "certificates": [],
                     })
                     continue
+
+                bytes_this_file = 0
                 try:
-                    sub_st = os.fstat(sub_fd)
-                    if not stat.S_ISDIR(sub_st.st_mode) or sub_st.st_ino != pre_st.st_ino or sub_st.st_dev != pre_st.st_dev:
+                    st_before = os.fstat(file_fd)
+                    if not stat.S_ISREG(st_before.st_mode):
+                        add_entry({
+                            "entry_id": entry_id,
+                            "depth": depth,
+                            "outcome": "excluded_special_file",
+                            "relative_path": rel_path,
+                            "candidate_open_attempted": True,
+                            "bytes_read": 0,
+                            "certificate_parse_attempts": 0,
+                            "certificates": [],
+                        })
+                        continue
+                    if st_before.st_dev != root_dev:
+                        add_entry({
+                            "entry_id": entry_id,
+                            "depth": depth,
+                            "outcome": "excluded_cross_device",
+                            "relative_path": rel_path,
+                            "candidate_open_attempted": True,
+                            "bytes_read": 0,
+                            "certificate_parse_attempts": 0,
+                            "certificates": [],
+                        })
+                        continue
+                    if st_before.st_nlink > 1:
+                        add_entry({
+                            "entry_id": entry_id,
+                            "depth": depth,
+                            "outcome": "excluded_hardlink",
+                            "relative_path": rel_path,
+                            "candidate_open_attempted": True,
+                            "bytes_read": 0,
+                            "certificate_parse_attempts": 0,
+                            "certificates": [],
+                        })
+                        continue
+                    if st_before.st_dev != pre_st.st_dev or st_before.st_ino != pre_st.st_ino:
                         add_entry({
                             "entry_id": entry_id,
                             "depth": depth,
                             "outcome": "changed_during_read",
                             "relative_path": rel_path,
-                            "candidate_open_attempted": False,
+                            "candidate_open_attempted": True,
                             "bytes_read": 0,
                             "certificate_parse_attempts": 0,
                             "certificates": [],
                         })
                         continue
-                    dir_key = (sub_st.st_dev, sub_st.st_ino)
-                    if dir_key in visited_dirs:
+                    if st_before.st_size > MAX_FILE_BYTES:
                         add_entry({
                             "entry_id": entry_id,
                             "depth": depth,
-                            "outcome": "excluded_repeated_directory",
+                            "outcome": "file_too_large",
                             "relative_path": rel_path,
-                            "candidate_open_attempted": False,
+                            "candidate_open_attempted": True,
                             "bytes_read": 0,
                             "certificate_parse_attempts": 0,
                             "certificates": [],
                         })
                         continue
-                    visited_dirs.add(dir_key)
-                    dir_rec = {
-                        "entry_id": entry_id,
-                        "depth": depth,
-                        "outcome": "directory_opened",
-                        "relative_path": rel_path,
-                        "candidate_open_attempted": False,
-                        "bytes_read": 0,
-                        "certificate_parse_attempts": 0,
-                        "certificates": [],
-                    }
-                    if not add_entry(dir_rec):
+
+                    if time.monotonic() >= deadline:
+                        add_entry({
+                            "entry_id": entry_id,
+                            "depth": depth,
+                            "outcome": "not_attempted_budget",
+                            "relative_path": rel_path,
+                            "candidate_open_attempted": True,
+                            "bytes_read": 0,
+                            "certificate_parse_attempts": 0,
+                            "certificates": [],
+                        })
+                        set_stop("time_limit")
                         return
-                    walk_dir(sub_fd, rel_parts, depth + 1, dir_rec)
-                finally:
-                    os.close(sub_fd)
-                continue
 
-            if not stat.S_ISREG(pre_st.st_mode):
-                add_entry({
-                    "entry_id": entry_id,
-                    "depth": depth,
-                    "outcome": "excluded_special_file",
-                    "relative_path": rel_path,
-                    "candidate_open_attempted": False,
-                    "bytes_read": 0,
-                    "certificate_parse_attempts": 0,
-                    "certificates": [],
-                })
-                continue
+                    # Re-validate actual maximum possible read against remaining aggregate budget.
+                    read_cap = min(st_before.st_size + 1, MAX_FILE_BYTES + 1)
+                    if total_bytes_read + read_cap > MAX_TOTAL_BYTES_READ:
+                        add_entry({
+                            "entry_id": entry_id,
+                            "depth": depth,
+                            "outcome": "not_attempted_budget",
+                            "relative_path": rel_path,
+                            "candidate_open_attempted": True,
+                            "bytes_read": 0,
+                            "certificate_parse_attempts": 0,
+                            "certificates": [],
+                        })
+                        set_stop("byte_limit")
+                        return
 
-            if pre_st.st_dev != root_dev:
-                add_entry({
-                    "entry_id": entry_id,
-                    "depth": depth,
-                    "outcome": "excluded_cross_device",
-                    "relative_path": rel_path,
-                    "candidate_open_attempted": False,
-                    "bytes_read": 0,
-                    "certificate_parse_attempts": 0,
-                    "certificates": [],
-                })
-                continue
+                    with os.fdopen(file_fd, "rb", closefd=False) as handle:
+                        data = handle.read(read_cap)
+                    bytes_this_file = len(data)
+                    total_bytes_read += bytes_this_file
 
-            ext = Path(name).suffix.lower()
-            if ext not in CANDIDATE_EXTENSIONS:
-                add_entry({
-                    "entry_id": entry_id,
-                    "depth": depth,
-                    "outcome": "excluded_extension",
-                    "relative_path": rel_path,
-                    "candidate_open_attempted": False,
-                    "bytes_read": 0,
-                    "certificate_parse_attempts": 0,
-                    "certificates": [],
-                })
-                continue
-
-            if pre_st.st_nlink > 1:
-                add_entry({
-                    "entry_id": entry_id,
-                    "depth": depth,
-                    "outcome": "excluded_hardlink",
-                    "relative_path": rel_path,
-                    "candidate_open_attempted": False,
-                    "bytes_read": 0,
-                    "certificate_parse_attempts": 0,
-                    "certificates": [],
-                })
-                continue
-
-            if total_open_attempts >= MAX_CANDIDATE_OPEN_ATTEMPTS:
-                add_entry({
-                    "entry_id": entry_id,
-                    "depth": depth,
-                    "outcome": "not_attempted_budget",
-                    "relative_path": rel_path,
-                    "candidate_open_attempted": False,
-                    "bytes_read": 0,
-                    "certificate_parse_attempts": 0,
-                    "certificates": [],
-                })
-                stop_reason = "file_limit"
-                return
-
-            if pre_st.st_size > MAX_FILE_BYTES:
-                add_entry({
-                    "entry_id": entry_id,
-                    "depth": depth,
-                    "outcome": "file_too_large",
-                    "relative_path": rel_path,
-                    "candidate_open_attempted": False,
-                    "bytes_read": 0,
-                    "certificate_parse_attempts": 0,
-                    "certificates": [],
-                })
-                continue
-
-            reserve_bytes = min(pre_st.st_size + 1, MAX_FILE_BYTES + 1)
-            if total_bytes_read + reserve_bytes > MAX_TOTAL_BYTES_READ:
-                add_entry({
-                    "entry_id": entry_id,
-                    "depth": depth,
-                    "outcome": "not_attempted_budget",
-                    "relative_path": rel_path,
-                    "candidate_open_attempted": False,
-                    "bytes_read": 0,
-                    "certificate_parse_attempts": 0,
-                    "certificates": [],
-                })
-                stop_reason = "byte_limit"
-                return
-
-            total_open_attempts += 1
-            file_fd: int | None = None
-            try:
-                file_fd = os.open(name, _open_file_flags(), dir_fd=dir_fd)
-            except OSError as exc:
-                outcome = "excluded_symlink_or_reparse" if exc.errno == errno.ELOOP else "inaccessible"
-                add_entry({
-                    "entry_id": entry_id,
-                    "depth": depth,
-                    "outcome": outcome,
-                    "relative_path": rel_path,
-                    "candidate_open_attempted": True,
-                    "bytes_read": 0,
-                    "certificate_parse_attempts": 0,
-                    "certificates": [],
-                })
-                continue
-
-            try:
-                st_before = os.fstat(file_fd)
-                if not stat.S_ISREG(st_before.st_mode):
-                    add_entry({
-                        "entry_id": entry_id,
-                        "depth": depth,
-                        "outcome": "excluded_special_file",
-                        "relative_path": rel_path,
-                        "candidate_open_attempted": True,
-                        "bytes_read": 0,
-                        "certificate_parse_attempts": 0,
-                        "certificates": [],
-                    })
-                    continue
-                if st_before.st_dev != root_dev:
-                    add_entry({
-                        "entry_id": entry_id,
-                        "depth": depth,
-                        "outcome": "excluded_cross_device",
-                        "relative_path": rel_path,
-                        "candidate_open_attempted": True,
-                        "bytes_read": 0,
-                        "certificate_parse_attempts": 0,
-                        "certificates": [],
-                    })
-                    continue
-                if st_before.st_nlink > 1:
-                    add_entry({
-                        "entry_id": entry_id,
-                        "depth": depth,
-                        "outcome": "excluded_hardlink",
-                        "relative_path": rel_path,
-                        "candidate_open_attempted": True,
-                        "bytes_read": 0,
-                        "certificate_parse_attempts": 0,
-                        "certificates": [],
-                    })
-                    continue
-                if st_before.st_dev != pre_st.st_dev or st_before.st_ino != pre_st.st_ino:
-                    add_entry({
-                        "entry_id": entry_id,
-                        "depth": depth,
-                        "outcome": "changed_during_read",
-                        "relative_path": rel_path,
-                        "candidate_open_attempted": True,
-                        "bytes_read": 0,
-                        "certificate_parse_attempts": 0,
-                        "certificates": [],
-                    })
-                    continue
-                if st_before.st_size > MAX_FILE_BYTES:
-                    add_entry({
-                        "entry_id": entry_id,
-                        "depth": depth,
-                        "outcome": "file_too_large",
-                        "relative_path": rel_path,
-                        "candidate_open_attempted": True,
-                        "bytes_read": 0,
-                        "certificate_parse_attempts": 0,
-                        "certificates": [],
-                    })
-                    continue
-
-                with os.fdopen(file_fd, "rb", closefd=False) as handle:
-                    data = handle.read(MAX_FILE_BYTES + 1)
-                bytes_this_file = len(data)
-                total_bytes_read += bytes_this_file
-
-                st_after = os.fstat(file_fd)
-                post_parent_st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-                if (
-                    _file_identity(st_before) != _file_identity(st_after)
-                    or _file_identity(st_after) != _file_identity(post_parent_st)
-                    or bytes_this_file != st_before.st_size
-                ):
+                    st_after = os.fstat(file_fd)
+                    post_parent_st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                    if (
+                        _file_identity(st_before) != _file_identity(st_after)
+                        or _file_identity(st_after) != _file_identity(post_parent_st)
+                        or bytes_this_file != st_before.st_size
+                    ):
+                        add_entry({
+                            "entry_id": entry_id,
+                            "depth": depth,
+                            "outcome": "changed_during_read",
+                            "relative_path": rel_path,
+                            "candidate_open_attempted": True,
+                            "bytes_read": bytes_this_file,
+                            "certificate_parse_attempts": 0,
+                            "certificates": [],
+                        })
+                        continue
+                except OSError:
                     add_entry({
                         "entry_id": entry_id,
                         "depth": depth,
@@ -744,120 +849,120 @@ def discover_local_certificates(
                         "certificates": [],
                     })
                     continue
-            except OSError:
-                add_entry({
-                    "entry_id": entry_id,
-                    "depth": depth,
-                    "outcome": "changed_during_read",
-                    "relative_path": rel_path,
-                    "candidate_open_attempted": True,
-                    "bytes_read": 0,
-                    "certificate_parse_attempts": 0,
-                    "certificates": [],
-                })
-                continue
-            finally:
-                os.close(file_fd)
+                finally:
+                    os.close(file_fd)
 
-            if bytes_this_file > MAX_FILE_BYTES:
-                add_entry({
-                    "entry_id": entry_id,
-                    "depth": depth,
-                    "outcome": "file_too_large",
-                    "relative_path": rel_path,
-                    "candidate_open_attempted": True,
-                    "bytes_read": bytes_this_file,
-                    "certificate_parse_attempts": 0,
-                    "certificates": [],
-                })
-                continue
+                if bytes_this_file > MAX_FILE_BYTES:
+                    add_entry({
+                        "entry_id": entry_id,
+                        "depth": depth,
+                        "outcome": "file_too_large",
+                        "relative_path": rel_path,
+                        "candidate_open_attempted": True,
+                        "bytes_read": bytes_this_file,
+                        "certificate_parse_attempts": 0,
+                        "certificates": [],
+                    })
+                    continue
 
-            if total_bytes_read > MAX_TOTAL_BYTES_READ:
-                add_entry({
-                    "entry_id": entry_id,
-                    "depth": depth,
-                    "outcome": "not_attempted_budget",
-                    "relative_path": rel_path,
-                    "candidate_open_attempted": True,
-                    "bytes_read": bytes_this_file,
-                    "certificate_parse_attempts": 0,
-                    "certificates": [],
-                })
-                stop_reason = "byte_limit"
-                return
+                if total_bytes_read > MAX_TOTAL_BYTES_READ:
+                    add_entry({
+                        "entry_id": entry_id,
+                        "depth": depth,
+                        "outcome": "not_attempted_budget",
+                        "relative_path": rel_path,
+                        "candidate_open_attempted": True,
+                        "bytes_read": bytes_this_file,
+                        "certificate_parse_attempts": 0,
+                        "certificates": [],
+                    })
+                    set_stop("byte_limit")
+                    return
 
-            is_pem = b"-----BEGIN" in data
-            try:
-                blobs = parse_certificate_bundle(data)
-            except DiscoveryError as exc:
-                outcome = "bundle_too_large" if "maximum certificate count" in str(exc) else "invalid_format"
-                add_entry({
-                    "entry_id": entry_id,
-                    "depth": depth,
-                    "outcome": outcome,
-                    "relative_path": rel_path,
-                    "candidate_open_attempted": True,
-                    "bytes_read": bytes_this_file,
-                    "certificate_parse_attempts": 0,
-                    "certificates": [],
-                })
-                continue
-
-            if (
-                total_parse_attempts + len(blobs) > MAX_CERT_PARSE_ATTEMPTS
-                or total_occurrences + len(blobs) > MAX_CERT_OCCURRENCES
-            ):
-                add_entry({
-                    "entry_id": entry_id,
-                    "depth": depth,
-                    "outcome": "not_attempted_budget",
-                    "relative_path": rel_path,
-                    "candidate_open_attempted": True,
-                    "bytes_read": bytes_this_file,
-                    "certificate_parse_attempts": 0,
-                    "certificates": [],
-                })
-                stop_reason = "certificate_limit"
-                return
-
-            parsed_certs: list[dict[str, Any]] = []
-            entry_parses = 0
-            entry_outcome = "observed"
-            for blob in blobs:
-                if time.monotonic() >= deadline:
-                    entry_outcome = "not_attempted_budget"
-                    stop_reason = "time_limit"
-                    break
-                entry_parses += 1
-                total_parse_attempts += 1
+                is_pem = b"-----BEGIN" in data
                 try:
-                    cert = _parse_single_cert_blob(blob, is_pem=is_pem)
-                    meta = certificate_inventory(cert, now)
-                except DiscoveryError:
-                    entry_outcome = "invalid_format"
-                    parsed_certs = []
-                    break
-                if not _validate_cert_metadata_subset(meta["certificate"]):
-                    entry_outcome = "metadata_unsupported"
-                    parsed_certs = []
-                    break
-                parsed_certs.append({
-                    "certificate": meta["certificate"],
-                    "findings": meta["findings"],
-                })
+                    blobs = parse_certificate_bundle(data)
+                except DiscoveryError as exc:
+                    outcome = "bundle_too_large" if "maximum certificate count" in str(exc) else "invalid_format"
+                    add_entry({
+                        "entry_id": entry_id,
+                        "depth": depth,
+                        "outcome": outcome,
+                        "relative_path": rel_path,
+                        "candidate_open_attempted": True,
+                        "bytes_read": bytes_this_file,
+                        "certificate_parse_attempts": 0,
+                        "certificates": [],
+                    })
+                    continue
 
-            if entry_outcome == "observed":
-                total_occurrences += len(parsed_certs)
-            add_entry({
-                "entry_id": entry_id,
-                "depth": depth,
-                "outcome": entry_outcome,
-                "relative_path": rel_path,
-                "candidate_open_attempted": True,
-                "bytes_read": bytes_this_file,
-                "certificate_parse_attempts": entry_parses,
-                "certificates": parsed_certs if entry_outcome == "observed" else [],
-            })
+                if (
+                    total_parse_attempts + len(blobs) > MAX_CERT_PARSE_ATTEMPTS
+                    or total_occurrences + len(blobs) > MAX_CERT_OCCURRENCES
+                ):
+                    add_entry({
+                        "entry_id": entry_id,
+                        "depth": depth,
+                        "outcome": "not_attempted_budget",
+                        "relative_path": rel_path,
+                        "candidate_open_attempted": True,
+                        "bytes_read": bytes_this_file,
+                        "certificate_parse_attempts": 0,
+                        "certificates": [],
+                    })
+                    set_stop("certificate_limit")
+                    return
+
+                parsed_certs: list[dict[str, Any]] = []
+                entry_parses = 0
+                entry_outcome = "observed"
+                for blob in blobs:
+                    if time.monotonic() >= deadline:
+                        entry_outcome = "not_attempted_budget"
+                        set_stop("time_limit")
+                        break
+                    entry_parses += 1
+                    total_parse_attempts += 1
+                    try:
+                        cert = _parse_single_cert_blob(blob, is_pem=is_pem)
+                        meta = certificate_inventory(cert, now)
+                    except DiscoveryError:
+                        entry_outcome = "invalid_format"
+                        parsed_certs = []
+                        break
+                    if not _validate_cert_metadata_subset(meta["certificate"]):
+                        entry_outcome = "metadata_unsupported"
+                        parsed_certs = []
+                        break
+                    parsed_certs.append({
+                        "certificate": meta["certificate"],
+                        "findings": meta["findings"],
+                    })
+
+                if entry_outcome == "observed":
+                    committed = add_entry({
+                        "entry_id": entry_id,
+                        "depth": depth,
+                        "outcome": entry_outcome,
+                        "relative_path": rel_path,
+                        "candidate_open_attempted": True,
+                        "bytes_read": bytes_this_file,
+                        "certificate_parse_attempts": entry_parses,
+                        "certificates": parsed_certs,
+                    })
+                    if committed:
+                        total_occurrences += len(parsed_certs)
+                else:
+                    add_entry({
+                        "entry_id": entry_id,
+                        "depth": depth,
+                        "outcome": entry_outcome,
+                        "relative_path": rel_path,
+                        "candidate_open_attempted": True,
+                        "bytes_read": bytes_this_file,
+                        "certificate_parse_attempts": entry_parses,
+                        "certificates": [],
+                    })
 
     try:
         walk_dir(root_fd, (), 1, None)
@@ -880,4 +985,7 @@ def discover_local_certificates(
     snapshot = make_snapshot(overall_status, completeness, stop_reason)
     if len(_serialize_snapshot(snapshot)) > MAX_SERIALIZED_BYTES:
         raise DiscoveryError("Serialized local certificate snapshot exceeded safety limit.")
+    # Self-validate with the inventory schema validator before emitting.
+    from .inventory import validate_snapshot_record
+    validate_snapshot_record(snapshot)
     return snapshot
