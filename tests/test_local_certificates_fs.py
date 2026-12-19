@@ -249,6 +249,36 @@ class LocalCertificatesFSTest(unittest.TestCase):
             self.assertEqual(snap["status"], "partial")
             InventoryBuilder().add_record(snap)
 
+    def test_empty_cert_file_and_omitted_excluded_entry_are_importable(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            (root / "valid.pem").write_bytes(self.pem)
+            (root / "empty.pem").write_bytes(b"")
+            snap = discover_local_certificates(root)
+            oc = snap["coverage"]["outcome_counts"]
+            self.assertEqual(oc["observed"], 1)
+            self.assertEqual(oc["invalid_format"], 1)
+            self.assertEqual(snap["status"], "partial")
+            self.assertEqual(snap["observation_completeness"], "incomplete")
+            b1 = InventoryBuilder()
+            b1.add_record(snap)
+            verify_referential_integrity(b1.build())
+
+        with tempfile.TemporaryDirectory() as d2:
+            root2 = Path(d2).resolve()
+            (root2 / "note.txt").write_bytes(b"hello")
+            with patch("crypto_guard.local_certificates.MAX_SERIALIZED_BYTES", 2048):
+                snap_omitted = discover_local_certificates(root2)
+            self.assertEqual(snap_omitted["coverage"]["stop_reason"], "output_limit")
+            self.assertEqual(snap_omitted["coverage"]["outcome_counts"]["omitted_output_budget"], 1)
+            entry = snap_omitted["entries"][0]
+            self.assertFalse(entry["candidate_open_attempted"])
+            self.assertEqual(entry["bytes_read"], 0)
+            self.assertEqual(entry["certificate_parse_attempts"], 0)
+            b2 = InventoryBuilder()
+            b2.add_record(snap_omitted)
+            verify_referential_integrity(b2.build())
+
 
 if __name__ == "__main__":
     unittest.main()

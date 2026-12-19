@@ -1045,10 +1045,14 @@ def _validate_local_certificates_record(record: dict[str, Any]) -> dict[str, Any
                 raise DiscoveryError("Directory entry must not report file open, read, or parse work.")
         elif outcome in INTENTIONAL_EXCLUSIONS and (ebytes != 0 or eparses != 0):
             raise DiscoveryError("Excluded entry must not report bytes read or parse attempts.")
-        elif outcome in {"invalid_format", "bundle_too_large", "metadata_unsupported", "omitted_output_budget"}:
+        elif outcome == "invalid_format":
+            if not open_att:
+                raise DiscoveryError("invalid_format entry requires an opened file.")
+        elif outcome in {"bundle_too_large", "metadata_unsupported"}:
             if not open_att or ebytes <= 0:
                 raise DiscoveryError(f"{outcome} entry requires an opened file with bytes read.")
-            if outcome == "omitted_output_budget" and rel_path is not None:
+        elif outcome == "omitted_output_budget":
+            if rel_path is not None:
                 raise DiscoveryError("omitted_output_budget entry must not include relative_path.")
         elif outcome == "file_too_large" and eparses != 0:
             raise DiscoveryError("file_too_large entry must not report parse attempts.")
