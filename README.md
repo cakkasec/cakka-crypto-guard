@@ -2,7 +2,7 @@
 
 An open-source, local-first cryptographic asset discovery toolkit from Cakka Security.
 
-**Status: early development prototype.** The current version inventories an explicitly supplied public X.509 certificate or observes one authorised TLS endpoint. It produces a small JSON inventory and preliminary findings. It is not a comprehensive cryptographic audit, a compliance attestation, a CBOM generator or an assessment of an organisation's overall quantum readiness.
+**Status: early development prototype.** The current version inventories an explicitly supplied public X.509 certificate, observes one authorised TLS endpoint, or observes Stage 1 advertised SSH-2 transport metadata on one authorised SSH endpoint. It produces a small JSON inventory and preliminary findings. It is not a comprehensive cryptographic audit, a compliance attestation, a CBOM generator or an assessment of an organisation's overall quantum readiness.
 
 ## Who it is for
 
@@ -10,7 +10,7 @@ IT and security teams, particularly resource-constrained organisations in Myanma
 
 ## Getting started
 
-Requires Python 3.11 or later. Installation may require network access to obtain the Python dependency. Scans are local except for an explicit TLS connection; no vendor account is needed.
+Requires Python 3.11 or later. Installation may require network access to obtain the Python dependency. Scans are local except for explicitly authorised TLS or SSH connections; no vendor account is needed.
 
 ```bash
 git clone https://github.com/cakkasec/cakka-crypto-guard.git
@@ -37,6 +37,14 @@ crypto-guard tls example.com --port 443 --authorized
 ```
 
 The example host is a placeholder for your own permitted target. Do not use the tool against systems without permission. The TLS connection uses the operating system/Python trust configuration, hostname verification, a bounded socket timeout, and the runtime's secure TLS defaults. Failed connections are reported as unsuccessful observations, not proof of insecurity. It does not enumerate every protocol, cipher, certificate chain or key establishment algorithm.
+
+Observe one SSH-2 service that you are authorised to assess (Stage 1: advertised transport metadata only, no authentication or key exchange):
+
+```bash
+crypto-guard ssh example.com --port 22 --authorized
+```
+
+The raw SSH server version banner is omitted by default to minimise infrastructure fingerprinting. Pass `--include-banner` only if explicitly needed and treat the output as more sensitive. Stage 1 reports **advertised** `SSH_MSG_KEXINIT` algorithm lists and protocol extension indicators (`ext-info-s`, `kex-strict-s-v00@openssh.com`), not negotiated algorithms, host key sizes or verified server identity.
 
 The tool writes JSON to standard output. Redirect it only to an approved, access-controlled location:
 
