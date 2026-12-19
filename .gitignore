@@ -14,3 +14,8 @@ reports/
 *.p12
 *.pfx
 .env*
+
+# Keep generated inventory snapshots out of the repository.
+*inventory*.json
+!examples/*.json
+!tests/**/*.json

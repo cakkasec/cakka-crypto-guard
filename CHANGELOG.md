@@ -1,5 +1,16 @@
 # Release notes
 
+## v0.1.0-alpha.2
+
+- Shareable exports use randomly ordered identifiers across every collection and omit ports, exact times and certificate validity dates. Coverage counters are recalculated from the exported graph.
+- Basic TLS refuses configured key logging and uses a shared cooperative deadline and four address attempts.
+- Imported findings and observations carry imported-claim confidence; SSH classifications are recomputed from advertised lists.
+- Additional schema, graph and defensive-copy checks; failed extended TLS probes cannot mint positive graph evidence.
+- Python support is bounded to 3.11–3.13; cryptography is bounded to the 50.x series. Dependencies are not fully locked.
+- CI uses commit-pinned actions with read-only repository permissions.
+
+See the corresponding GitHub release notes for the full release commit SHA and verified test and CI results.
+
 ## v0.1.0-alpha.1
 
 First developer preview of Cakka Crypto Guard. Apache-2.0, local-first, no account or telemetry.
@@ -22,4 +33,4 @@ First developer preview of Cakka Crypto Guard. Apache-2.0, local-first, no accou
 
 ### Verification
 
-The discovery implementation in PR #5 was independently reviewed and merged at 3679b56, with 83 unit tests passing and 18 PR CI jobs successful. Release packaging and documentation are reviewed separately. 
+Release commit: `bbc4648f17082d5f1bde1c2fbd3453c9f0c7da47`. Local suite: 83 tests. CI matrix: nine jobs per run across Linux, macOS and Windows with Python 3.11–3.13. The release commit main-branch run passed all nine jobs.

@@ -1,3 +1,5 @@
+> Historical design notes. Implementation and release status are tracked in ROADMAP.md and CHANGELOG.md. These plans are retained for design traceability.
+
 # Phase 1 Implementation Plan — Cakka Crypto Guard
 
 **Document status:** Phase 1A Stage 1 approved and implemented on `feat/phase-1a-ssh-discovery`  

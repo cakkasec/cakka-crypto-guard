@@ -2,12 +2,14 @@
 
 The alpha is for controlled testing, not an assurance of security or compliance.
 
-## Install from the versioned source
+## Install from the release tag
+
+The following commands apply once the versioned release tag is published.
 
 Install Python 3.11, 3.12 or 3.13 and Git. The installation can contact package repositories to obtain build tools and the cryptography dependency.
 
 ```bash
-git clone --branch v0.1.0-alpha.1 https://github.com/cakkasec/cakka-crypto-guard.git
+git clone --branch v0.1.0-alpha.2 https://github.com/cakkasec/cakka-crypto-guard.git
 cd cakka-crypto-guard
 python -m venv .venv
 ```
@@ -20,7 +22,7 @@ crypto-guard --version
 crypto-guard --help
 ```
 
-The version should be `0.1.0a1`. See [README](../README.md) for all discovery commands.
+The version should be `0.1.0a2`. See [README](../README.md) for all discovery commands.
 
 ## Try a safe offline example
 

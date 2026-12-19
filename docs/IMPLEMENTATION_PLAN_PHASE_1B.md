@@ -1,3 +1,5 @@
+> Historical design notes. Implementation and release status are tracked in ROADMAP.md and CHANGELOG.md. These plans are retained for design traceability.
+
 # Phase 1B Design Specification — Extended TLS Cryptographic Discovery
 
 **Document status:** Approved with mandatory refinements — implementing on `feat/phase-1b-extended-tls`  

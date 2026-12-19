@@ -85,10 +85,76 @@ class CoreTest(unittest.TestCase):
                 main(["tls", "example.com"])
             collector.assert_not_called()
 
+    def test_basic_tls_keylog_fails_before_network(self):
+        import os
+        import ssl
+        with patch.dict(os.environ, {"SSLKEYLOGFILE": "synthetic-keylog-path"}), patch("crypto_guard.core.socket.getaddrinfo") as resolve, patch("crypto_guard.core.ssl.create_default_context") as context:
+            with self.assertRaises(DiscoveryError):
+                inspect_tls("synthetic.invalid", 443)
+            context.assert_not_called()
+            resolve.assert_not_called()
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        with patch.dict(os.environ, {}, clear=True), patch("crypto_guard.core.ssl.create_default_context", return_value=context), patch("crypto_guard.core.socket.getaddrinfo") as resolve, patch.object(ssl.SSLContext, "keylog_filename", "configured"):
+            with self.assertRaises(DiscoveryError):
+                inspect_tls("synthetic.invalid", 443)
+            resolve.assert_not_called()
+
+    def test_basic_tls_attempt_budget(self):
+        import socket
+        from unittest.mock import MagicMock
+        addresses = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 443))] * 8
+        sock = MagicMock()
+        sock.connect.side_effect = OSError("synthetic failure")
+        with patch("crypto_guard.core.socket.getaddrinfo", return_value=addresses), patch("crypto_guard.core.socket.socket", return_value=sock) as connect:
+            with self.assertRaises(DiscoveryError):
+                inspect_tls("synthetic.invalid", 443)
+            self.assertEqual(connect.call_count, 4)
+            self.assertEqual(sock.close.call_count, 4)
+
+    def test_certificate_key_families_short_rsa_and_future_validity(self):
+        from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "synthetic.invalid")])
+        for key, expected, algorithm in (
+            (ec.generate_private_key(ec.SECP256R1()), "EC", hashes.SHA256()),
+            (ed25519.Ed25519PrivateKey.generate(), "Ed25519", None),
+            (rsa.generate_private_key(public_exponent=65537, key_size=1024), "RSA", hashes.SHA256()),
+        ):
+            cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                    .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                    .not_valid_before(NOW + timedelta(days=1))
+                    .not_valid_after(NOW + timedelta(days=90)).sign(key, algorithm))
+            result = certificate_inventory(cert, NOW)
+            self.assertEqual(result["certificate"]["public_key_family"], expected)
+            rules = {f["rule_id"] for f in result["findings"]}
+            self.assertIn("CERT_NOT_YET_VALID", rules)
+            if expected == "RSA":
+                self.assertIn("RSA_SHORT_KEY", rules)
+
+    def test_sha1_finding_from_mocked_legacy_certificate(self):
+        from unittest.mock import Mock
+        # Modern cryptography refuses SHA-1 signing. Exercise the collector's
+        # legacy hash classification with synthetic certificate metadata only.
+        legacy = Mock(wraps=self.cert)
+        legacy.signature_hash_algorithm = hashes.SHA1()
+        legacy.not_valid_before_utc = self.cert.not_valid_before_utc
+        legacy.not_valid_after_utc = self.cert.not_valid_after_utc
+        legacy.signature_algorithm_oid = self.cert.signature_algorithm_oid
+        findings = certificate_inventory(legacy, NOW)["findings"]
+        self.assertIn("LEGACY_CERT_HASH", {f["rule_id"] for f in findings})
+
+    def test_cli_version_and_help(self):
+        from crypto_guard import __version__
+        for flag, text in (("--version", __version__), ("--help", "inventory")):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as exc:
+                main([flag])
+            self.assertEqual(exc.exception.code, 0)
+            self.assertIn(text, out.getvalue())
+
     def test_tls_failure(self):
-        with patch("crypto_guard.core.socket.create_connection", side_effect=OSError("sensitive info")):
+        with patch("crypto_guard.core.socket.getaddrinfo", side_effect=OSError("sensitive info")):
             with self.assertRaisesRegex(DiscoveryError, "TLS connection or certificate verification failed"):
-                inspect_tls("example.com", 443)
+                inspect_tls("synthetic.invalid", 443)
 
 
 if __name__ == "__main__":

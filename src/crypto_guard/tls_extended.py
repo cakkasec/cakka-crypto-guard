@@ -82,7 +82,7 @@ def _remaining_timeout(deadline: float) -> float:
 
 
 def _assert_no_env_keylog() -> None:
-    if os.environ.get("SSLKEYLOGFILE"):
+    if "SSLKEYLOGFILE" in os.environ:
         raise DiscoveryError(
             "TLS key logging is enabled in the environment; refusing extended TLS observation."
         )
@@ -97,7 +97,7 @@ def _new_verified_context(
     """
     _assert_no_env_keylog()
     ctx = context_factory() if context_factory is not None else ssl.create_default_context()
-    if getattr(ctx, "keylog_filename", None):
+    if getattr(ctx, "keylog_filename", None) is not None:
         raise DiscoveryError(
             "TLS context has key logging enabled; refusing extended TLS observation."
         )
