@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -23,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .core import DiscoveryError
+from .core import DiscoveryError, validate_host
 from .local_certificates import (
     ENTRY_OUTCOMES_SET,
     FIXED_CERT_FINDINGS,
@@ -50,6 +51,7 @@ from .ssh import (
     KNOWN_PROTOCOL_EXTENSIONS,
     MAC_CLASSIFICATIONS,
     MAX_ALGORITHM_NAME_BYTES,
+    assess_ssh_observation,
 )
 
 from .tls_extended import (
@@ -279,7 +281,7 @@ _VALID_REFERENCE_BASES = frozenset({
     "protocol_signal",
 })
 _VALID_SEVERITIES = frozenset({"high", "medium", "low", "info"})
-_VALID_CONFIDENCES = frozenset({"observed", "advertised", "inferred", "unknown"})
+_VALID_CONFIDENCES = frozenset({"observed", "advertised", "inferred", "unknown", "imported_claim"})
 _VALID_CAP_KINDS = frozenset({"algorithm", "protocol_extension"})
 _VALID_CAP_ROLES = frozenset({
     "key_exchange", "host_key_signature", "encryption", "mac", "compression", "cipher_suite", "extension_signal",
@@ -461,12 +463,15 @@ def _check_depth_and_values(obj: Any, depth: int = 0) -> None:
     if isinstance(obj, float):
         if not math.isfinite(obj):
             raise DiscoveryError("Non-finite numeric value rejected.")
+    elif isinstance(obj, str):
+        if len(obj) > 4096:
+            raise DiscoveryError("JSON string exceeded safety limit.")
     elif isinstance(obj, dict):
         if len(obj) > MAX_COLLECTION_ITEMS:
             raise DiscoveryError("JSON object size exceeded safety limit.")
         for key, value in obj.items():
-            if not isinstance(key, str):
-                raise DiscoveryError("JSON object keys must be strings.")
+            if not isinstance(key, str) or len(key) > 4096:
+                raise DiscoveryError("JSON object keys must be bounded strings.")
             _check_depth_and_values(value, depth + 1)
     elif isinstance(obj, list):
         if len(obj) > MAX_COLLECTION_ITEMS:
@@ -484,8 +489,8 @@ def _require_keys(obj: dict[str, Any], allowed: frozenset[str], label: str) -> N
 def _require_str(value: Any, label: str, allow_none: bool = False) -> str | None:
     if value is None and allow_none:
         return None
-    if not isinstance(value, str):
-        raise DiscoveryError(f"Invalid type for {label}.")
+    if not isinstance(value, str) or len(value) > 4096:
+        raise DiscoveryError(f"Invalid type or length for {label}.")
     return value
 
 
@@ -494,10 +499,30 @@ def _require_iso_timestamp(value: Any, label: str, allow_none: bool = False) -> 
     if text is None:
         return None
     try:
-        datetime.fromisoformat(text)
-    except ValueError:
-        raise DiscoveryError(f"Invalid ISO-8601 timestamp for {label}.") from None
-    return text
+        stamp = datetime.fromisoformat(text)
+        if stamp.tzinfo is None or stamp.utcoffset() is None:
+            raise ValueError
+        return stamp.astimezone(timezone.utc).isoformat()
+    except (ValueError, OverflowError):
+        raise DiscoveryError(f"Invalid timezone-aware ISO-8601 timestamp for {label}.") from None
+
+
+def _validate_address(value: Any, label: str) -> str | None:
+    address = _require_str(value, label, allow_none=True)
+    if address is not None:
+        try:
+            ipaddress.ip_address(address)
+        except ValueError:
+            raise DiscoveryError(f"Invalid IP address for {label}.") from None
+    return address
+
+
+def _validate_tls_parameters(version: str | None, cipher: str | None, extended: bool = False) -> None:
+    versions = {"TLSv1.2", "TLSv1.3"} if extended else {"TLSv1", "TLSv1.0", "TLSv1.1", "TLSv1.2", "TLSv1.3", "SSLv3"}
+    if version is not None and version not in versions:
+        raise DiscoveryError("Invalid TLS protocol version.")
+    if cipher is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", cipher):
+        raise DiscoveryError("Invalid TLS cipher suite syntax.")
 
 
 def _require_int(value: Any, label: str, allow_none: bool = False) -> int | None:
@@ -568,7 +593,13 @@ def _validate_certificate_dict(cert: Any, label: str = "certificate") -> None:
         raise DiscoveryError(f"Invalid {label} SHA-256 fingerprint.")
     _require_iso_timestamp(cert.get("not_before"), f"{label}.not_before", allow_none=True)
     _require_iso_timestamp(cert.get("not_after"), f"{label}.not_after", allow_none=True)
-    _require_str(cert.get("public_key_family"), f"{label}.public_key_family")
+    family = _require_str(cert.get("public_key_family"), f"{label}.public_key_family")
+    if family not in _VALID_PUBLIC_KEY_FAMILIES:
+        raise DiscoveryError("Invalid public key family.")
+    before = _require_iso_timestamp(cert.get("not_before"), f"{label}.not_before", allow_none=True)
+    after = _require_iso_timestamp(cert.get("not_after"), f"{label}.not_after", allow_none=True)
+    if before and after and datetime.fromisoformat(before) > datetime.fromisoformat(after):
+        raise DiscoveryError("Inverted certificate validity.")
     bits = _require_int(cert.get("public_key_bits"), f"{label}.public_key_bits", allow_none=True)
     if bits is not None and not 1 <= bits <= MAX_KEY_BITS:
         raise DiscoveryError(f"Invalid {label}.public_key_bits.")
@@ -605,6 +636,8 @@ def _validate_tls_extended_record(record: dict[str, Any]) -> dict[str, Any]:
     completeness = _require_str(
         record.get("observation_completeness"), "observation_completeness", allow_none=True
     )
+    if completeness is not None and completeness not in _VALID_COMPLETENESS:
+        raise DiscoveryError("Invalid observation completeness.")
     if status in {"partial", "error"} and completeness in _COMPLETE_COMPLETENESS_VALUES:
         raise DiscoveryError("Partial or failed record cannot claim complete observation status.")
     _require_bool(record.get("authenticated"), "authenticated", allow_none=True)
@@ -618,16 +651,22 @@ def _validate_tls_extended_record(record: dict[str, Any]) -> dict[str, Any]:
     host = _require_str(source.get("host"), "source.host")
     if not host:
         raise DiscoveryError("source.host must be non-empty.")
+    validate_host(host)
     port = _require_int(source.get("port"), "source.port")
     if port is None or not 1 <= port <= 65535:
         raise DiscoveryError("Invalid source.port.")
-    src_connected = _require_str(source.get("connected_address"), "source.connected_address", allow_none=True)
+    src_connected = _validate_address(source.get("connected_address"), "source.connected_address")
 
     policy = record.get("policy_notes")
     if policy is not None:
         if not isinstance(policy, dict):
             raise DiscoveryError("policy_notes must be an object.")
         _require_keys(policy, _TLS_EXT_POLICY_KEYS, "policy_notes")
+        for flag in ("tls10_tls11_probed", "insecure_fallback_allowed"):
+            if flag in policy and policy[flag] is not False:
+                raise DiscoveryError("Contradictory TLS probe policy.")
+        if "deprecated_probe_status" in policy and policy["deprecated_probe_status"] != "not_probed_policy":
+            raise DiscoveryError("Contradictory deprecated protocol policy.")
 
     probes = record.get("probes")
     if not isinstance(probes, list) or not 1 <= len(probes) <= MAX_TOTAL_PROBES:
@@ -682,9 +721,13 @@ def _validate_tls_extended_record(record: dict[str, Any]) -> dict[str, Any]:
         if pstatus in {"partial", "error"} and pcomp in _COMPLETE_COMPLETENESS_VALUES:
             raise DiscoveryError("Partial or failed probe cannot claim complete observation status.")
         _require_iso_timestamp(probe.get("observed_at"), "probe.observed_at", allow_none=True)
-        paddr = _require_str(probe.get("connected_address"), "probe.connected_address", allow_none=True)
+        paddr = _validate_address(probe.get("connected_address"), "probe.connected_address")
         peer_val = _require_str(probe.get("peer_validation"), "probe.peer_validation", allow_none=True)
         chain_status = _require_str(probe.get("chain_status"), "probe.chain_status", allow_none=True)
+        if peer_val is not None and peer_val not in _VALID_REPORTED_PEER_VALIDATION:
+            raise DiscoveryError("Invalid probe peer validation.")
+        if chain_status is not None and chain_status not in {"empty", "chain_unavailable_on_runtime", "unavailable", "complete_runtime_chain", "truncated", "incomplete"}:
+            raise DiscoveryError("Invalid chain status.")
         pqc_ke = _require_str(probe.get("pqc_key_establishment_signal"), "probe.pqc_key_establishment_signal", allow_none=True)
         if pqc_ke is not None and pqc_ke != "unknown":
             raise DiscoveryError("0.2-tls-extended requires pqc_key_establishment_signal to remain unknown.")
@@ -733,6 +776,9 @@ def _validate_tls_extended_record(record: dict[str, Any]) -> dict[str, Any]:
             if kex_grp is not None and kex_grp != "unknown_not_exposed_by_runtime":
                 raise DiscoveryError("0.2-tls-extended requires key_exchange_group to remain unknown_not_exposed_by_runtime.")
 
+        if neg is not None:
+            _validate_tls_parameters(neg.get("protocol_version"), neg.get("cipher_suite"), extended=True)
+
         # Outcome / status / completeness / verification consistency (all 7 outcomes).
         if outcome == "supported_verified":
             if pstatus != "observed" or pcomp != "leaf_and_negotiated_tls" or peer_val != "verified_by_runtime":
@@ -756,6 +802,18 @@ def _validate_tls_extended_record(record: dict[str, Any]) -> dict[str, Any]:
             if neg is not None or probe.get("certificate") is not None:
                 raise DiscoveryError("Skipped probe must not carry negotiated or certificate evidence.")
 
+        # A partial mismatch or missing leaf may be retained as a negative
+        # observation, but must not be promoted to positive graph evidence.
+        if outcome != "supported_verified":
+            mismatch = (
+                outcome == "handshake_failed" and pstatus == "partial" and neg is not None
+                and (probe.get("certificate") is None or
+                     (peer_val == "verified_by_runtime" and
+                      ((req_ver is not None and neg.get("protocol_version") != req_ver) or
+                       (req_cipher is not None and neg.get("cipher_suite") != req_cipher))))
+            )
+            if not mismatch and (neg is not None or probe.get("certificate") is not None or probe.get("chain_certificates")):
+                raise DiscoveryError("Failed or skipped probe carries contradictory positive evidence.")
         leaf_fp: str | None = None
         if probe.get("certificate") is not None:
             _validate_certificate_dict(probe["certificate"], "probe.certificate")
@@ -786,6 +844,8 @@ def _validate_tls_extended_record(record: dict[str, Any]) -> dict[str, Any]:
                     if prov != "runtime_validated_chain_member" or role != "runtime_validated_chain_certificate":
                         raise DiscoveryError("Non-leaf chain member must have runtime_validated_chain_member provenance.")
 
+            if seen_positions != set(range(len(chain))) or (chain and leaf_fp is None):
+                raise DiscoveryError("Chain positions must be contiguous and bound to the peer leaf.")
             if chain_status in {"empty", "chain_unavailable_on_runtime", "unavailable"} and chain:
                 raise DiscoveryError("Contradictory non-empty chain_certificates for empty/unavailable chain_status.")
             if chain_status in {"complete_runtime_chain", "truncated"} and not chain:
@@ -1142,6 +1202,8 @@ def validate_snapshot_record(record: dict[str, Any]) -> dict[str, Any]:
     completeness = _require_str(
         record.get("observation_completeness"), "observation_completeness", allow_none=True
     )
+    if completeness is not None and completeness not in _VALID_COMPLETENESS:
+        raise DiscoveryError("Invalid observation completeness.")
     if status in {"partial", "error"} and completeness in _COMPLETE_COMPLETENESS_VALUES:
         raise DiscoveryError("Partial or failed record cannot claim complete observation status.")
 
@@ -1162,11 +1224,12 @@ def validate_snapshot_record(record: dict[str, Any]) -> dict[str, Any]:
         host = _require_str(source.get("host"), "source.host")
         if not host:
             raise DiscoveryError("source.host must be non-empty.")
+        validate_host(host)
         port = _require_int(source.get("port"), "source.port")
         if port is None or not 1 <= port <= 65535:
             raise DiscoveryError("Invalid source.port.")
         if source_type == "ssh_endpoint":
-            _require_str(source.get("connected_address"), "source.connected_address", allow_none=True)
+            _validate_address(source.get("connected_address"), "source.connected_address")
 
     if source_type == "public_certificate_file":
         if record.get("negotiated_tls") is not None or record.get("ssh") is not None:
@@ -1180,21 +1243,9 @@ def validate_snapshot_record(record: dict[str, Any]) -> dict[str, Any]:
 
     cert = record.get("certificate")
     if cert is not None:
-        if not isinstance(cert, dict):
-            raise DiscoveryError("certificate must be a JSON object.")
-        _require_keys(cert, _CERT_KEYS, "certificate")
-        fp = _require_str(cert.get("fingerprint_sha256"), "certificate.fingerprint_sha256")
-        if fp is None or not _HEX64_RE.fullmatch(fp):
-            raise DiscoveryError("Invalid certificate SHA-256 fingerprint.")
-        _require_iso_timestamp(cert.get("not_before"), "certificate.not_before", allow_none=True)
-        _require_iso_timestamp(cert.get("not_after"), "certificate.not_after", allow_none=True)
-        _require_str(cert.get("public_key_family"), "certificate.public_key_family")
-        bits = _require_int(cert.get("public_key_bits"), "certificate.public_key_bits", allow_none=True)
-        if bits is not None and not 1 <= bits <= MAX_KEY_BITS:
-            raise DiscoveryError("Invalid certificate.public_key_bits.")
-        _require_str(cert.get("signature_algorithm_oid"), "certificate.signature_algorithm_oid", allow_none=True)
-        _require_str(cert.get("signature_hash"), "certificate.signature_hash", allow_none=True)
-        _require_str(cert.get("pqc_public_key_signal"), "certificate.pqc_public_key_signal", allow_none=True)
+        _validate_certificate_dict(cert)
+    if status != "observed" and source_type in {"tls_endpoint", "public_certificate_file"} and (cert is not None or record.get("negotiated_tls") is not None):
+        raise DiscoveryError("Failed or partial legacy record carries positive evidence.")
 
     tls = record.get("negotiated_tls")
     if tls is not None:
@@ -1203,7 +1254,10 @@ def validate_snapshot_record(record: dict[str, Any]) -> dict[str, Any]:
         _require_keys(tls, _TLS_KEYS, "negotiated_tls")
         _require_str(tls.get("version"), "negotiated_tls.version", allow_none=True)
         _require_str(tls.get("cipher_suite"), "negotiated_tls.cipher_suite", allow_none=True)
-        _require_str(tls.get("peer_validation"), "negotiated_tls.peer_validation", allow_none=True)
+        peer = _require_str(tls.get("peer_validation"), "negotiated_tls.peer_validation", allow_none=True)
+        if peer is not None and peer not in _VALID_REPORTED_PEER_VALIDATION:
+            raise DiscoveryError("Invalid TLS peer validation.")
+        _validate_tls_parameters(tls.get("version"), tls.get("cipher_suite"))
 
     ssh = record.get("ssh")
     if ssh is not None:
@@ -1213,7 +1267,14 @@ def validate_snapshot_record(record: dict[str, Any]) -> dict[str, Any]:
         _require_str(ssh.get("protocol_version"), "ssh.protocol_version")
         _require_int(ssh.get("pre_banner_lines_skipped"), "ssh.pre_banner_lines_skipped", allow_none=True)
         _require_bool(ssh.get("banner_included"), "ssh.banner_included", allow_none=True)
-        _require_str(ssh.get("raw_banner"), "ssh.raw_banner", allow_none=True)
+        banner = _require_str(ssh.get("raw_banner"), "ssh.raw_banner", allow_none=True)
+        proto = ssh["protocol_version"]
+        if not re.fullmatch(r"[0-9]{1,8}\.[0-9]{1,8}", proto):
+            raise DiscoveryError("Invalid SSH version.")
+        if bool(banner is not None) != bool(ssh.get("banner_included")):
+            raise DiscoveryError("Contradictory SSH banner flag.")
+        if banner is not None and (len(banner) > 255 or not banner.startswith(f"SSH-{proto}-") or any(ord(c) < 32 or ord(c) > 126 for c in banner)):
+            raise DiscoveryError("Invalid SSH banner.")
         _require_bool(ssh.get("first_kex_packet_follows"), "ssh.first_kex_packet_follows", allow_none=True)
         _require_str_list(ssh.get("languages_client_to_server"), "ssh.languages_client_to_server", allow_none=True)
         _require_str_list(ssh.get("languages_server_to_client"), "ssh.languages_server_to_client", allow_none=True)
@@ -1233,6 +1294,8 @@ def validate_snapshot_record(record: dict[str, Any]) -> dict[str, Any]:
                     raise DiscoveryError(f"Mandatory SSH list '{k}' must be non-empty.")
                 for name in names:
                     _validate_algo_name(name, k)
+        if adv is not None and (proto not in {"2.0", "1.99"} or all(name in KNOWN_PROTOCOL_EXTENSIONS for name in adv["kex_algorithms"])):
+            raise DiscoveryError("Contradictory SSH KEX evidence.")
         exts = ssh.get("protocol_extensions")
         if exts is not None:
             if not isinstance(exts, list) or len(exts) > MAX_COLLECTION_ITEMS:
@@ -1244,7 +1307,8 @@ def validate_snapshot_record(record: dict[str, Any]) -> dict[str, Any]:
                 ind = _require_str(ext.get("indicator"), "protocol_extension.indicator")
                 if ind is not None:
                     _validate_algo_name(ind, "protocol_extension.indicator")
-                _require_str(ext.get("source_list"), "protocol_extension.source_list", allow_none=True)
+                if ext.get("source_list") != "kex_algorithms" or adv is None:
+                    raise DiscoveryError("Contradictory SSH extension provenance.")
                 _require_str(ext.get("purpose"), "protocol_extension.purpose", allow_none=True)
                 _require_str(ext.get("reference"), "protocol_extension.reference", allow_none=True)
 
@@ -1425,6 +1489,8 @@ class InventoryBuilder:
     """Builds a deduplicated, provenance-preserving 0.2-inventory object."""
 
     def __init__(self, declared_scope: str | None = None) -> None:
+        if declared_scope is not None and (not isinstance(declared_scope, str) or len(declared_scope) > 1024):
+            raise DiscoveryError("Declared scope must be a string of at most 1024 characters.")
         self.declared_scope = declared_scope
         self.sources: dict[str, dict[str, Any]] = {}
         self.assets: dict[str, dict[str, Any]] = {}
@@ -1490,6 +1556,8 @@ class InventoryBuilder:
             missing_metadata.append("reference")
 
         evidence = raw_finding.get("evidence")
+        if batch.observations[observation_id].get("ingestion_method") != "trusted_runtime":
+            verification_status = "imported_claim_unverified"
         fnd_core: dict[str, Any] = {
             "observation_id": observation_id,
             "rule_id": raw_finding["rule_id"],
@@ -1497,7 +1565,7 @@ class InventoryBuilder:
             "category": raw_finding.get("category"),
             "reference_basis": reference_basis,
             "severity": raw_finding["severity"],
-            "confidence": raw_finding.get("confidence"),
+            "confidence": "imported_claim" if verification_status == "imported_claim_unverified" else raw_finding.get("confidence"),
             "verification_status": verification_status,
             "target_type": target_type,
             "target_id": target_id,
@@ -1549,6 +1617,19 @@ class InventoryBuilder:
         trusted_runtime: bool,
     ) -> str:
         record = validate_snapshot_record(record)
+        record = copy.deepcopy(record)
+        # Canonical UTC before IDs are generated. Input is validated first.
+        def normalise_dates(obj: Any) -> None:
+            if isinstance(obj, dict):
+                for key, value in obj.items():
+                    if key in {"observed_at", "not_before", "not_after"} and isinstance(value, str):
+                        obj[key] = _require_iso_timestamp(value, key)
+                    else:
+                        normalise_dates(value)
+            elif isinstance(obj, list):
+                for value in obj:
+                    normalise_dates(value)
+        normalise_dates(record)
         batch = _StagingBatch(self)
 
         if "schema_version" not in record:
@@ -1656,7 +1737,7 @@ class InventoryBuilder:
             "reported_client_authenticated": False,
             "verification_status": ver_status,
             "verification_context": ver_context,
-            "confidence": "observed" if cert_raw else "unknown",
+            "confidence": ("observed" if cert_raw else "unknown") if trusted_runtime else "imported_claim",
             "pqc_public_key_signal": cert_raw.get("pqc_public_key_signal", "unknown") if cert_raw else None,
             "connected_address": None,
             "raw_banner": None,
@@ -1755,7 +1836,7 @@ class InventoryBuilder:
             "reported_client_authenticated": False,
             "verification_status": ver_status,
             "verification_context": ver_context,
-            "confidence": "observed" if status == "observed" else "unknown",
+            "confidence": ("observed" if status == "observed" else "unknown") if trusted_runtime else "imported_claim",
             "pqc_public_key_signal": cert_raw.get("pqc_public_key_signal", "unknown") if cert_raw else None,
             "connected_address": None,
             "raw_banner": None,
@@ -1914,7 +1995,7 @@ class InventoryBuilder:
                 "reported_client_authenticated": False,
                 "verification_status": ver_status,
                 "verification_context": ver_context,
-                "confidence": "observed" if outcome == "supported_verified" else "unknown",
+                "confidence": ("observed" if outcome == "supported_verified" else "unknown") if trusted_runtime else "imported_claim",
                 "pqc_public_key_signal": cert_raw.get("pqc_public_key_signal", "unknown") if cert_raw else None,
                 "connected_address": probe.get("connected_address"),
                 "raw_banner": None,
@@ -1953,6 +2034,11 @@ class InventoryBuilder:
 
             primary_target_type = "observation"
             primary_target_id = obs_id
+
+            if outcome != "supported_verified":
+                # Keep negative/mismatch metadata in the observation only.
+                # It does not establish a certificate, protocol or capability.
+                continue
 
             if cert_raw:
                 leaf_asset_id = self._add_certificate_asset(batch, cert_raw)
@@ -2122,7 +2208,7 @@ class InventoryBuilder:
             "reported_client_authenticated": False,
             "verification_status": ver_status_ok,
             "verification_context": ver_context_ok,
-            "confidence": "observed" if record["status"] == "observed" else "unknown",
+            "confidence": ("observed" if record["status"] == "observed" else "unknown") if trusted_runtime else "imported_claim",
             "pqc_public_key_signal": None,
             "certificate_asset_id": None,
             "connected_address": None,
@@ -2167,7 +2253,7 @@ class InventoryBuilder:
                         "reported_client_authenticated": False,
                         "verification_status": ver_status_ok,
                         "verification_context": ver_context_ok,
-                        "confidence": "observed",
+                        "confidence": "observed" if trusted_runtime else "imported_claim",
                         "pqc_public_key_signal": cert_raw.get("pqc_public_key_signal", "unknown"),
                         "certificate_asset_id": asset_id,
                         "connected_address": None,
@@ -2259,9 +2345,16 @@ class InventoryBuilder:
 
         ssh_raw = record.get("ssh") or {}
         assessment = record.get("assessment") or {}
-        rules_version = record.get("rules_version") or assessment.get("rules_version")
         adv = ssh_raw.get("advertised_algorithms")
         exts = ssh_raw.get("protocol_extensions") or []
+        # Recompute classifications from the supplied advertised algorithms,
+        # not from a caller's asserted classification or PQC assessment.
+        if not trusted_runtime and ssh_raw.get("protocol_version"):
+            _, assessment = assess_ssh_observation(
+                ssh_raw["protocol_version"],
+                {"advertised_algorithms": adv, "protocol_extensions": exts} if adv is not None else None,
+            )
+        rules_version = assessment.get("rules_version") or record.get("rules_version")
         status = record["status"]
         completeness = record.get("observation_completeness") or (
             "failed" if status == "error" else ("identification_only" if status == "partial" else "banner_and_kexinit")
@@ -2291,7 +2384,7 @@ class InventoryBuilder:
             "reported_client_authenticated": False,
             "verification_status": ver_status,
             "verification_context": ver_context,
-            "confidence": "advertised" if adv is not None else "observed",
+            "confidence": ("advertised" if adv is not None else "observed") if trusted_runtime else "imported_claim",
             "pqc_public_key_signal": None,
             "connected_address": source_raw.get("connected_address"),
             "raw_banner": ssh_raw.get("raw_banner"),
@@ -2435,7 +2528,7 @@ class InventoryBuilder:
             "relationships": [self.relationships[k] for k in sorted(self.relationships)],
         }
         verify_referential_integrity(inventory)
-        return inventory
+        return copy.deepcopy(inventory)
 
 
 def _index_unique(items: list[dict[str, Any]], id_field: str, allowed_prefixes: tuple[str, ...]) -> dict[str, dict[str, Any]]:
@@ -2594,6 +2687,14 @@ def _is_recognised_public_algorithm(name: str, protocol: str | None) -> bool:
 
 
 def export_inventory(inventory: dict[str, Any], profile: str = "local") -> dict[str, Any]:
+    """Export a builder-generated local inventory, never authenticate caller JSON."""
+    try:
+        return _export_inventory(inventory, profile)
+    except (KeyError, TypeError, AttributeError, RecursionError, ValueError):
+        raise DiscoveryError("Invalid inventory graph or export field.") from None
+
+
+def _export_inventory(inventory: dict[str, Any], profile: str = "local") -> dict[str, Any]:
     """Export inventory under 'local' or strict value-allowlisted 'shareable' profile.
 
     Never mutates the original inventory. Under 'shareable', builds brand-new
@@ -2602,6 +2703,23 @@ def export_inventory(inventory: dict[str, Any], profile: str = "local") -> dict[
     """
     if profile not in {"local", "shareable"}:
         raise DiscoveryError("Unsupported export profile.")
+    try:
+        if not isinstance(inventory, dict) or inventory.get("schema_version") != INVENTORY_SCHEMA_VERSION:
+            raise DiscoveryError("Expected a builder-generated inventory.")
+        for collection, limit in (
+            ("sources", MAX_TOTAL_SOURCES), ("assets", MAX_TOTAL_ASSETS),
+            ("capabilities", MAX_TOTAL_CAPABILITIES), ("observations", MAX_TOTAL_OBSERVATIONS),
+            ("findings", MAX_TOTAL_FINDINGS), ("relationships", MAX_TOTAL_RELATIONSHIPS),
+        ):
+            rows = inventory[collection]
+            if not isinstance(rows, list) or len(rows) > limit or any(not isinstance(row, dict) for row in rows):
+                raise DiscoveryError("Invalid inventory collection.")
+            for row in rows:
+                _check_depth_and_values(row)
+        _check_depth_and_values(inventory["coverage_summary"])
+        verify_referential_integrity(inventory)
+    except (KeyError, TypeError, AttributeError, RecursionError):
+        raise DiscoveryError("Invalid inventory graph.") from None
     if profile == "local":
         cloned = copy.deepcopy(inventory)
         cloned["redaction_profile"] = "local"
@@ -2625,13 +2743,11 @@ def export_inventory(inventory: dict[str, Any], profile: str = "local") -> dict[
     # 1. Sources (field + value allowlisted)
     out_sources: list[dict[str, Any]] = []
     for src in inventory["sources"]:
-        port = src.get("port")
-        safe_port = port if (isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535) else None
         out_sources.append({
             "source_id": rand_id(src["source_id"], "source"),
             "source_type": _allow_value(src.get("source_type"), _VALID_SOURCE_TYPES, "unknown_legacy_error"),
             "host": None,
-            "port": safe_port,
+            "port": None,
             "source_label": None,
             "redacted": True,
         })
@@ -2646,8 +2762,8 @@ def export_inventory(inventory: dict[str, Any], profile: str = "local") -> dict[
                 "asset_id": rand_id(asset["asset_id"], "asset_cert"),
                 "asset_type": "certificate",
                 "fingerprint_sha256": None,
-                "not_before": _safe_iso(asset.get("not_before")),
-                "not_after": _safe_iso(asset.get("not_after")),
+                "not_before": None,
+                "not_after": None,
                 "public_key_family": _allow_value(asset.get("public_key_family"), _VALID_PUBLIC_KEY_FAMILIES, "other_redacted"),
                 "public_key_bits": safe_bits,
                 "signature_algorithm_oid": _allow_value(asset.get("signature_algorithm_oid"), _VALID_SIGNATURE_OIDS, None),
@@ -2701,7 +2817,7 @@ def export_inventory(inventory: dict[str, Any], profile: str = "local") -> dict[
             "collector": _allow_value(obs.get("collector"), _VALID_COLLECTORS, "unknown_legacy_error"),
             "originating_collector": _allow_value(obs.get("originating_collector"), _VALID_ORIGINATING_COLLECTORS, "legacy_cli_error"),
             "ingestion_method": _allow_value(obs.get("ingestion_method"), _VALID_INGESTION_METHODS, "offline_json_file"),
-            "observed_at": _safe_iso(obs.get("observed_at")),
+            "observed_at": None,
             "status": safe_status,
             "observation_completeness": _allow_value(obs.get("observation_completeness"), _VALID_COMPLETENESS, "incomplete"),
             "independently_verified": bool(obs.get("independently_verified", False)),
@@ -2711,7 +2827,8 @@ def export_inventory(inventory: dict[str, Any], profile: str = "local") -> dict[
             "reported_client_authenticated": bool(obs.get("reported_client_authenticated", False)),
             "verification_status": _allow_value(obs.get("verification_status"), _VALID_VERIFICATION_STATUSES, "unknown"),
             "verification_context": _allow_value(obs.get("verification_context"), _VALID_VERIFICATION_CONTEXTS, "imported_collector_claim"),
-            "confidence": _allow_value(obs.get("confidence"), _VALID_CONFIDENCES, "unknown"),
+            "confidence": ("imported_claim" if obs.get("ingestion_method") != "trusted_runtime" else
+                           _allow_value(obs.get("confidence"), _VALID_CONFIDENCES, "unknown")),
             "pqc_public_key_signal": _allow_value(obs.get("pqc_public_key_signal"), _VALID_PQC_SIGNALS, "unknown"),
             "certificate_asset_id": (
                 id_map[obs["certificate_asset_id"]]
@@ -2726,7 +2843,9 @@ def export_inventory(inventory: dict[str, Any], profile: str = "local") -> dict[
 
     # 5. Findings (field + value allowlisted)
     out_findings: list[dict[str, Any]] = []
+    observations_by_id = {obs["observation_id"]: obs for obs in inventory["observations"]}
     for fnd in inventory["findings"]:
+        imported = observations_by_id[fnd["observation_id"]].get("ingestion_method") != "trusted_runtime"
         mm = [x for x in (fnd.get("missing_metadata") or []) if x in {"rules_version", "reference_basis", "reference"}]
         out_findings.append({
             "finding_id": rand_id(fnd["finding_id"], "finding"),
@@ -2738,8 +2857,8 @@ def export_inventory(inventory: dict[str, Any], profile: str = "local") -> dict[
             "category": _allow_value(fnd.get("category"), _VALID_CATEGORIES, None),
             "reference_basis": _allow_value(fnd.get("reference_basis"), _VALID_REFERENCE_BASES, None),
             "severity": _allow_value(fnd.get("severity"), _VALID_SEVERITIES, "info"),
-            "confidence": _allow_value(fnd.get("confidence"), _VALID_CONFIDENCES, "unknown"),
-            "verification_status": _allow_value(fnd.get("verification_status"), _VALID_VERIFICATION_STATUSES, "unknown"),
+            "confidence": "imported_claim" if imported else _allow_value(fnd.get("confidence"), _VALID_CONFIDENCES, "unknown"),
+            "verification_status": "imported_claim_unverified" if imported else _allow_value(fnd.get("verification_status"), _VALID_VERIFICATION_STATUSES, "unknown"),
             "missing_metadata": mm,
             "detail": None,
             "evidence": None,
@@ -2816,14 +2935,15 @@ def export_inventory(inventory: dict[str, Any], profile: str = "local") -> dict[
     result = {
         "schema_version": INVENTORY_SCHEMA_VERSION,
         "tool_version": __version__,
-        "generated_at": _safe_iso(inventory.get("generated_at")),
+        "generated_at": None,
         "redaction_profile": "shareable",
         "cbom_compliance_status": "not_validated",
         "privacy_notice": (
             "Shareable export uses explicit field and value allowlists with random, "
             "export-specific pseudonyms across all six collections and omits "
             "hostnames, IPs, banners, fingerprints, free text, and internal "
-            "references. Output remains potentially sensitive and is NOT "
+            "references, ports, and exact timestamps. Collection order is based "
+            "only on random export IDs. Output remains potentially sensitive and is NOT "
             "guaranteed anonymous; review manually before external sharing."
         ),
         "coverage_summary": out_cov,
@@ -2834,6 +2954,14 @@ def export_inventory(inventory: dict[str, Any], profile: str = "local") -> dict[
         "findings": out_findings,
         "relationships": out_rels,
     }
+    # Original deterministic IDs must not influence the exported list order.
+    # Sort exclusively on fresh random export-local IDs.
+    for collection, id_field in (
+        ("sources", "source_id"), ("assets", "asset_id"),
+        ("capabilities", "capability_id"), ("observations", "observation_id"),
+        ("findings", "finding_id"), ("relationships", "relationship_id"),
+    ):
+        result[collection].sort(key=lambda row: row[id_field])
     verify_referential_integrity(result)
     return result
 

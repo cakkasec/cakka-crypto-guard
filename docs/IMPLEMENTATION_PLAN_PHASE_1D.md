@@ -1,3 +1,5 @@
+> Historical design notes. Implementation and release status are tracked in ROADMAP.md and CHANGELOG.md. These plans are retained for design traceability.
+
 # Phase 1D Design Specification — Unified Cryptographic Inventory Model
 
 **Document status:** Approved with mandatory refinements — implementing on `feat/phase-1d-crypto-inventory`  

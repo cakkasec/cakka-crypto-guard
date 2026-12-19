@@ -67,3 +67,10 @@ Explicit operator scope -> collector -> metadata normalisation -> preliminary as
 - OWASP CycloneDX CBOM: https://cyclonedx.org/capabilities/cbom/
 
 References guide future policy development. No certification, regulatory applicability or full alignment is claimed.
+
+
+## Alpha.2 hardening notes
+
+Basic TLS and extended TLS both reject configured key logging before network discovery, with certificate and hostname verification mandatory. Basic TLS uses at most four address attempts and a shared cooperative deadline covering connection and handshake. System DNS resolution itself may exceed this deadline. Failed or mismatched extended probes retain negative observation context only and do not create positive certificate, protocol or capability graph evidence.
+
+Shareable exports omit port and all observation, generation and certificate validity timestamps. All six collections are ordered by newly generated random identifiers, rather than the original deterministic identifiers. Graph patterns and retained algorithm/key properties can still correlate infrastructure. Offline snapshot observations and findings use imported-claim confidence; SSH classifications are recomputed from claimed advertised algorithm lists, without independent verification of those claims. Builder inputs and returned inventories are copied. The export API checks collection bounds and referential integrity; it is intended for builder-generated local inventories, not as an authenticity verifier of arbitrary JSON graphs.

@@ -7,7 +7,7 @@
 | 2 Inventory | Phase 1D Unified Cryptographic Inventory Model `0.2-inventory` (**merged via PR #2** — full-length SHA-256 IDs, atomic conflict checks, allowlisted `shareable` export, untrusted import boundaries); Phase 1E-Lite CSV/offline HTML reports (next after developer alpha); future CycloneDX 1.6 CBOM export validated against the official versioned schema. Test report rendering without leaking sensitive information. |
 | 3 PQC | Classify algorithm roles and dependencies, confidence and missing evidence, prioritisation and migration planning. Review rules against current NIST guidance and validate against known configurations. |
 | 4 Internal pilot | Written scope for Cakka-owned infrastructure, local processing, manual validation, incident procedure, false-positive/negative analysis, dependency review. |
-| 5A Developer alpha | Versioned GitHub source release, tested installation, synthetic inventory and clear limits. |
+| 5A Developer alpha | Alpha.1 source release published. Alpha.2 launch-hardening candidate under review. Versioned release, tested installation, synthetic inventory and clear limits. |
 | 5B Public beta | Cross-platform tests, accessibility/usability review, bilingual EN/MM quick-start, security review, release notes, signed/checksummed packages where feasible. |
 | 6 Services | Optional paid scoped assessments and training. Customer due diligence, service terms, privacy/retention agreement, methodology and clear limits before engaging. |
 

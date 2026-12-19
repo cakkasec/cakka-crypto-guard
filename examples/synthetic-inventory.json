@@ -1,7 +1,7 @@
 {
   "schema_version": "0.2-inventory",
-  "tool_version": "0.1.0a1",
-  "generated_at": "2026-12-19T15:53:59.752845+00:00",
+  "tool_version": "0.1.0a2",
+  "generated_at": "2026-12-19T16:51:24.663074+00:00",
   "redaction_profile": "local",
   "cbom_compliance_status": "not_validated",
   "coverage_summary": {
@@ -51,7 +51,40 @@
   "capabilities": [],
   "observations": [
     {
-      "observation_id": "observation:3a786646ce9393b0be89e68ed25c4cf145ead5a10e136f9438a7bf8de74ca674",
+      "observation_id": "observation:0a48b462986a72882982691353ad7abbd46bff1034e09358217f3d7b4bb74955",
+      "source_id": "source:aa3a220a27f27ddf6293002ec53b5cc9c28153752b6daeabcb246851223465b2",
+      "collector": "local_certificates",
+      "originating_collector": "local_certificate_directory",
+      "ingestion_method": "offline_json_file",
+      "observed_at": "2026-12-19T12:00:00+00:00",
+      "status": "observed",
+      "observation_completeness": "single_certificate",
+      "independently_verified": false,
+      "authenticated": false,
+      "reported_peer_validation": null,
+      "reported_server_identity_verified": false,
+      "reported_client_authenticated": false,
+      "verification_status": "imported_claim_unverified",
+      "verification_context": "imported_collector_claim",
+      "confidence": "imported_claim",
+      "pqc_public_key_signal": "classical_quantum_vulnerable",
+      "certificate_asset_id": "asset_cert:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "connected_address": null,
+      "raw_banner": null,
+      "rules_version": null,
+      "source_schema_version": "0.2-local-certificates",
+      "evidence_summary": {
+        "kind": "certificate_occurrence",
+        "entry_id": 1,
+        "certificate_index": 0,
+        "certificate_fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "limitations": [
+        "Local public certificate file metadata only; no chain or trust validation performed."
+      ]
+    },
+    {
+      "observation_id": "observation:3a17e4521af49cd9b718854dbd3f44f27e21b8f7915deb05844c5b3e11f0c2f1",
       "source_id": "source:aa3a220a27f27ddf6293002ec53b5cc9c28153752b6daeabcb246851223465b2",
       "collector": "local_certificates",
       "originating_collector": "local_certificate_directory",
@@ -66,7 +99,7 @@
       "reported_client_authenticated": false,
       "verification_status": "imported_claim_unverified",
       "verification_context": "imported_collector_claim",
-      "confidence": "observed",
+      "confidence": "imported_claim",
       "pqc_public_key_signal": null,
       "certificate_asset_id": null,
       "connected_address": null,
@@ -106,69 +139,36 @@
         "Local public certificate file metadata only; presence does not establish trust, deployment, or private-key possession.",
         "Relative paths are stripped during inventory ingestion."
       ]
-    },
-    {
-      "observation_id": "observation:d7529fb9c4d16f7907346f7dae3465eff9f74d776240d5e41e8343453bd32fc2",
-      "source_id": "source:aa3a220a27f27ddf6293002ec53b5cc9c28153752b6daeabcb246851223465b2",
-      "collector": "local_certificates",
-      "originating_collector": "local_certificate_directory",
-      "ingestion_method": "offline_json_file",
-      "observed_at": "2026-12-19T12:00:00+00:00",
-      "status": "observed",
-      "observation_completeness": "single_certificate",
-      "independently_verified": false,
-      "authenticated": false,
-      "reported_peer_validation": null,
-      "reported_server_identity_verified": false,
-      "reported_client_authenticated": false,
-      "verification_status": "imported_claim_unverified",
-      "verification_context": "imported_collector_claim",
-      "confidence": "observed",
-      "pqc_public_key_signal": "classical_quantum_vulnerable",
-      "certificate_asset_id": "asset_cert:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "connected_address": null,
-      "raw_banner": null,
-      "rules_version": null,
-      "source_schema_version": "0.2-local-certificates",
-      "evidence_summary": {
-        "kind": "certificate_occurrence",
-        "entry_id": 1,
-        "certificate_index": 0,
-        "certificate_fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-      },
-      "limitations": [
-        "Local public certificate file metadata only; no chain or trust validation performed."
-      ]
     }
   ],
   "findings": [],
   "relationships": [
     {
-      "relationship_id": "relationship:69400d76d5a6849f97badac15fb62bf6aaf2a6eea3e2bb8f0aec1fb375e884f7",
+      "relationship_id": "relationship:c43841e9cf85cb2be9c8586858182132489a68666a5cce0f95c7e16392901247",
+      "from_id": "observation:0a48b462986a72882982691353ad7abbd46bff1034e09358217f3d7b4bb74955",
+      "relation": "observed_by",
+      "to_id": "source:aa3a220a27f27ddf6293002ec53b5cc9c28153752b6daeabcb246851223465b2",
+      "observation_id": "observation:0a48b462986a72882982691353ad7abbd46bff1034e09358217f3d7b4bb74955"
+    },
+    {
+      "relationship_id": "relationship:d7b31d4182028a1ab56d5799a3a384086ae1176b3971bffb1268e9734bd6675f",
+      "from_id": "observation:3a17e4521af49cd9b718854dbd3f44f27e21b8f7915deb05844c5b3e11f0c2f1",
+      "relation": "observed_by",
+      "to_id": "source:aa3a220a27f27ddf6293002ec53b5cc9c28153752b6daeabcb246851223465b2",
+      "observation_id": "observation:3a17e4521af49cd9b718854dbd3f44f27e21b8f7915deb05844c5b3e11f0c2f1"
+    },
+    {
+      "relationship_id": "relationship:e43ffdd1efbe6daec92233e63b1ae4f4cece79d23ced97fabe0ed505fa0e22bf",
       "from_id": "source:aa3a220a27f27ddf6293002ec53b5cc9c28153752b6daeabcb246851223465b2",
       "relation": "contains_public_certificate",
       "to_id": "asset_cert:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "observation_id": "observation:d7529fb9c4d16f7907346f7dae3465eff9f74d776240d5e41e8343453bd32fc2",
+      "observation_id": "observation:0a48b462986a72882982691353ad7abbd46bff1034e09358217f3d7b4bb74955",
       "context": {
         "usage_role": "public_certificate_metadata",
         "verification_status": "imported_claim_unverified",
         "verification_context": "imported_collector_claim",
         "pqc_public_key_signal": "classical_quantum_vulnerable"
       }
-    },
-    {
-      "relationship_id": "relationship:81a96be66e588a4c926986cd27a300716ace05092cfdab004bdc228396012678",
-      "from_id": "observation:d7529fb9c4d16f7907346f7dae3465eff9f74d776240d5e41e8343453bd32fc2",
-      "relation": "observed_by",
-      "to_id": "source:aa3a220a27f27ddf6293002ec53b5cc9c28153752b6daeabcb246851223465b2",
-      "observation_id": "observation:d7529fb9c4d16f7907346f7dae3465eff9f74d776240d5e41e8343453bd32fc2"
-    },
-    {
-      "relationship_id": "relationship:a8db436a5c00ce15486e145425eedbe547b0679f3ba2887df37e5756db4db243",
-      "from_id": "observation:3a786646ce9393b0be89e68ed25c4cf145ead5a10e136f9438a7bf8de74ca674",
-      "relation": "observed_by",
-      "to_id": "source:aa3a220a27f27ddf6293002ec53b5cc9c28153752b6daeabcb246851223465b2",
-      "observation_id": "observation:3a786646ce9393b0be89e68ed25c4cf145ead5a10e136f9438a7bf8de74ca674"
     }
   ]
 }

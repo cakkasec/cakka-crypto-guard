@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Private vulnerability report
+    url: https://cakkasecurity.org/
+    about: Email hello@cakkasecurity.org for a secure reporting channel. Never upload real inventories, certificates, keys or infrastructure details.

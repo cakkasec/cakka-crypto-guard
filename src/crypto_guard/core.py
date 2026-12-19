@@ -7,6 +7,7 @@ import re
 import socket
 import ssl
 import stat
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from cryptography.hazmat.primitives.asymmetric import (
 
 from . import __version__
 
+MAX_TLS_CONNECT_ATTEMPTS = 4
 MAX_CERT_BYTES = 1024 * 1024
 PEM_CERT = re.compile(
     rb"\s*-----BEGIN CERTIFICATE-----\r?\n"
@@ -152,12 +154,48 @@ def inspect_file(path: Path) -> dict:
 
 def inspect_tls(host: str, port: int, timeout: float = 5.0) -> dict:
     host = validate_host(host)
-    if not 1 <= port <= 65535:
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
         raise DiscoveryError("Port must be between 1 and 65535.")
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0.5 <= timeout <= 30:
+        raise DiscoveryError("Timeout must be between 0.5 and 30 seconds.")
+    if "SSLKEYLOGFILE" in os.environ:
+        raise DiscoveryError("TLS key logging is configured; refusing TLS observation.")
     context = ssl.create_default_context()
+    if context.keylog_filename is not None or not context.check_hostname or context.verify_mode != ssl.CERT_REQUIRED:
+        raise DiscoveryError("TLS verification or key logging policy prevents observation.")
+
+    deadline = time.monotonic() + timeout
+
+    def remaining() -> float:
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError("Observation deadline exceeded.")
+        return seconds
+
     try:
-        with socket.create_connection((host, port), timeout=timeout) as tcp:
+        # System DNS can itself block beyond the cooperative deadline.
+        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        tcp = None
+        for family, socktype, proto, _, address in addresses[:MAX_TLS_CONNECT_ATTEMPTS]:
+            remaining()
+            try:
+                candidate = socket.socket(family, socktype, proto)
+                try:
+                    candidate.settimeout(remaining())
+                    candidate.connect(address)
+                except BaseException:
+                    candidate.close()
+                    raise
+            except OSError:
+                continue
+            tcp = candidate
+            break
+        if tcp is None:
+            raise OSError("No connection established.")
+        with tcp:
+            tcp.settimeout(remaining())
             with context.wrap_socket(tcp, server_hostname=host) as tls:
+                remaining()
                 data = tls.getpeercert(binary_form=True)
                 if not data:
                     raise DiscoveryError("No peer certificate observed.")

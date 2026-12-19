@@ -19,6 +19,13 @@ from crypto_guard.core import inspect_tls
 
 class LocalTLSTest(unittest.TestCase):
     def test_verified_loopback_tls(self):
+        self._verified_loopback_tls(ssl.TLSVersion.TLSv1_2, "TLSv1.2")
+
+    @unittest.skipUnless(ssl.HAS_TLSv1_3, "TLS 1.3 unavailable on runtime")
+    def test_verified_loopback_tls13(self):
+        self._verified_loopback_tls(ssl.TLSVersion.TLSv1_3, "TLSv1.3")
+
+    def _verified_loopback_tls(self, version, expected):
         now = datetime.now(timezone.utc)
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
@@ -41,11 +48,11 @@ class LocalTLSTest(unittest.TestCase):
                 serialization.NoEncryption()))
             key_path.chmod(0o600)
             server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            # Keep the fixture deterministic across platforms. The scanner
-            # retains its normal secure TLS negotiation defaults. Suppress
-            # TLS 1.3 post-handshake tickets by using TLS 1.2 in this fixture.
-            server_context.minimum_version = ssl.TLSVersion.TLSv1_2
-            server_context.maximum_version = ssl.TLSVersion.TLSv1_2
+            # Pin the loopback server version and avoid post-handshake tickets.
+            server_context.minimum_version = version
+            server_context.maximum_version = version
+            if version == ssl.TLSVersion.TLSv1_3:
+                server_context.num_tickets = 0
             server_context.load_cert_chain(cert_path, key_path)
             client_context = ssl.create_default_context(cafile=str(cert_path))
             errors = []
@@ -71,7 +78,7 @@ class LocalTLSTest(unittest.TestCase):
                         result = inspect_tls("127.0.0.1", port)
                     self.assertEqual(result["status"], "observed")
                     self.assertEqual(result["negotiated_tls"]["peer_validation"], "verified_by_runtime")
-                    self.assertEqual(result["negotiated_tls"]["version"], "TLSv1.2")
+                    self.assertEqual(result["negotiated_tls"]["version"], expected)
                     self.assertEqual(result["certificate"]["public_key_family"], "RSA")
                 finally:
                     thread.join(6)

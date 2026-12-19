@@ -343,6 +343,77 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(original, snapshot_before)
         self.assertIn("privacy_notice", redacted)
 
+    def test_shareable_order_uses_only_new_ids_and_omits_times_ports(self):
+        from unittest.mock import patch
+        b = InventoryBuilder()
+        b.add_record(sample_cert_record(fp=FP_A, bits=2048))
+        b.add_record(sample_cert_record(fp=FP_B, bits=4096))
+        b.add_record(sample_tls_record(fp=FP_A))
+        b.add_record(sample_ssh_record())
+        original = b.build()
+        # Force descending random replacements, then require ascending output.
+        # Unlike a probabilistic test this fails deterministically on the old code.
+        counter = iter(range(10000, 0, -1))
+        with patch("crypto_guard.inventory.secrets.token_hex", side_effect=lambda n: f"{next(counter):0{2*n}x}"):
+            redacted = export_inventory(original, profile="shareable")
+        for coll, field in (
+            ("sources", "source_id"), ("assets", "asset_id"),
+            ("capabilities", "capability_id"), ("observations", "observation_id"),
+            ("findings", "finding_id"), ("relationships", "relationship_id"),
+        ):
+            ids = [row[field] for row in redacted[coll]]
+            self.assertEqual(ids, sorted(ids))
+        orig_certs = [a["public_key_bits"] for a in original["assets"] if a["asset_type"] == "certificate"]
+        out_certs = [a["public_key_bits"] for a in redacted["assets"] if a["asset_type"] == "certificate"]
+        self.assertEqual(out_certs, list(reversed(orig_certs)))
+        self.assertTrue(all(row["port"] is None for row in redacted["sources"]))
+        self.assertTrue(all(row["observed_at"] is None for row in redacted["observations"]))
+        self.assertIsNone(redacted["generated_at"])
+        for asset in redacted["assets"]:
+            if asset["asset_type"] == "certificate":
+                self.assertIsNone(asset["not_before"])
+                self.assertIsNone(asset["not_after"])
+        self.assertNotIn(FP_A, json.dumps(redacted))
+        self.assertNotIn(FP_B, json.dumps(redacted))
+        verify_referential_integrity(redacted)
+
+    def test_imported_claim_confidence_and_defensive_copy(self):
+        record = sample_ssh_record()
+        b = InventoryBuilder()
+        b.add_record(record)
+        first = b.build()
+        record["ssh"]["advertised_algorithms"]["kex_algorithms"].append("mutated")
+        first["observations"][0]["evidence_summary"]["advertised_algorithms"]["kex_algorithms"].append("changed")
+        second = b.build()
+        self.assertNotIn("mutated", json.dumps(second))
+        self.assertNotIn("changed", json.dumps(second))
+        self.assertEqual(second["observations"][0]["confidence"], "imported_claim")
+        self.assertEqual(second["findings"][0]["confidence"], "imported_claim")
+        shared = export_inventory(second, profile="shareable")
+        self.assertEqual(shared["findings"][0]["confidence"], "imported_claim")
+        self.assertEqual(shared["findings"][0]["verification_status"], "imported_claim_unverified")
+
+    def test_invalid_export_and_scope(self):
+        with self.assertRaises(DiscoveryError):
+            export_inventory({}, profile="shareable")
+        with self.assertRaises(DiscoveryError):
+            InventoryBuilder(declared_scope="a" * 1025)
+        b = InventoryBuilder()
+        b.add_record(sample_tls_record())
+        bad = b.build()
+        bad["observations"][0]["source_id"] = "source:missing"
+        with self.assertRaises(DiscoveryError):
+            export_inventory(bad, profile="shareable")
+
+    def test_timestamp_normalises_before_identity_generation(self):
+        b = InventoryBuilder()
+        a = sample_cert_record(observed_at="2026-12-19T10:00:00+00:00")
+        c = sample_cert_record(observed_at="2026-12-19T12:00:00+02:00")
+        self.assertEqual(b.add_record(a), b.add_record(c))
+        c["observed_at"] = "2026-12-19T12:00:00"
+        with self.assertRaises(DiscoveryError):
+            b.add_record(c)
+
     def test_untrusted_offline_tls_import_is_not_verified_or_authenticated(self):
         with tempfile.TemporaryDirectory() as td:
             f = Path(td) / "tls.json"
@@ -504,10 +575,8 @@ class InventoryTest(unittest.TestCase):
 
     def test_shareable_export_value_allowlists_and_tls_cipher_secret(self):
         sentinel = "SENTINEL-SECRET-TOKEN-99"
-        tls_rec = sample_tls_record(peer_validation=sentinel)
+        tls_rec = sample_tls_record()
         tls_rec["rules_version"] = sentinel
-        tls_rec["observation_completeness"] = sentinel
-        tls_rec["certificate"]["public_key_family"] = sentinel
         tls_rec["certificate"]["signature_algorithm_oid"] = sentinel
         tls_rec["certificate"]["signature_hash"] = sentinel
         tls_rec["certificate"]["pqc_public_key_signal"] = sentinel
@@ -517,10 +586,12 @@ class InventoryTest(unittest.TestCase):
         b.add_record(tls_rec)
         inv = b.build()
         # Inject sentinel into relationship context as well.
-        inv["relationships"][-1]["context"]["usage_role"] = sentinel
-        inv["relationships"][-1]["context"]["verification_status"] = sentinel
-        inv["relationships"][-1]["context"]["verification_context"] = sentinel
-        inv["relationships"][-1]["context"]["pqc_public_key_signal"] = sentinel
+        inv["observations"][0]["observation_completeness"] = sentinel
+        cert = next(a for a in inv["assets"] if a["asset_type"] == "certificate")
+        cert["public_key_family"] = sentinel
+        ctx = next(r["context"] for r in inv["relationships"] if r.get("context"))
+        for field in ("usage_role", "verification_status", "verification_context", "pqc_public_key_signal"):
+            ctx[field] = sentinel
 
         redacted = export_inventory(inv, profile="shareable")
         dumped = json.dumps(redacted)

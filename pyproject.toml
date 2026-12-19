@@ -4,13 +4,30 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cakka-crypto-guard"
-version = "0.1.0a1"
+version = "0.1.0a2"
 description = "Local-first cryptographic asset discovery and assessment"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.14"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
-dependencies = ["cryptography>=45,<51"]
+license-files = ["LICENSE", "NOTICE"]
+dependencies = ["cryptography>=50,<51"]
+
+keywords = ["cryptography", "inventory", "tls", "ssh", "x509", "pqc"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: System Administrators",
+    "Topic :: Security :: Cryptography",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+
+[project.urls]
+Homepage = "https://cakkasecurity.org/"
+Repository = "https://github.com/cakkasec/cakka-crypto-guard"
+Issues = "https://github.com/cakkasec/cakka-crypto-guard/issues"
+Changelog = "https://github.com/cakkasec/cakka-crypto-guard/blob/main/CHANGELOG.md"
 
 [project.scripts]
 crypto-guard = "crypto_guard.cli:main"

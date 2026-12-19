@@ -1,3 +1,5 @@
+> Historical design notes. Implementation and release status are tracked in ROADMAP.md and CHANGELOG.md. These plans are retained for design traceability.
+
 # Phase 1C design: Local public certificate discovery
 
 **Status:** Revised draft for design review; no implementation approved by this document.  

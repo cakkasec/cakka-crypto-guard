@@ -2,7 +2,7 @@
 
 An open-source, local-first cryptographic asset discovery toolkit from Cakka Security.
 
-**Status: v0.1.0-alpha.1 developer preview.** Inventory public X.509 certificates, discover cryptographic metadata from explicitly authorised TLS and SSH endpoints, and combine local JSON snapshots into a unified inventory. Local directory discovery is available on Linux and macOS. This preview is intended for controlled evaluations and community feedback. It is not a comprehensive cryptographic audit, a compliance attestation, a validated CBOM generator or an assessment of an organisation's overall quantum readiness.
+**Status: v0.1.0-alpha.2 developer preview candidate (pending release verification).** Inventory public X.509 certificates, discover cryptographic metadata from explicitly authorised TLS and SSH endpoints, and combine local JSON snapshots into a unified inventory. Local directory discovery is available on Linux and macOS. This preview is intended for controlled evaluations and community feedback. It is not a comprehensive cryptographic audit, a compliance attestation, a validated CBOM generator or an assessment of an organisation's overall quantum readiness.
 
 ## Who it is for
 
@@ -10,10 +10,12 @@ IT and security teams, particularly resource-constrained organisations in Myanma
 
 ## Getting started
 
-Requires Python 3.11 or later. Installation may require network access to obtain the Python dependency. Scans are local except for explicitly authorised TLS or SSH connections; no vendor account is needed.
+The commands below install the alpha.2 candidate branch for controlled testing. The alpha.2 release tag will be created only after verification.
+
+Requires Python 3.11–3.13. Installation may require network access to obtain the Python dependency. Scans are local except for explicitly authorised TLS or SSH connections; no vendor account is needed.
 
 ```bash
-git clone --branch v0.1.0-alpha.1 https://github.com/cakkasec/cakka-crypto-guard.git
+git clone --branch fix/alpha2-launch-hardening https://github.com/cakkasec/cakka-crypto-guard.git
 cd cakka-crypto-guard
 python -m venv .venv
 # macOS/Linux:
@@ -33,15 +35,15 @@ Inspect a public certificate file (one PEM or DER X.509 certificate, maximum 1 M
 crypto-guard certificate /path/to/public-certificate.crt
 ```
 
-Observe one TLS service that you are authorised to assess:
+Single-endpoint authorised TLS discovery. Observe one TLS service that you are authorised to assess:
 
 ```bash
 crypto-guard tls example.com --port 443 --authorized
 ```
 
-The example host is a placeholder for your own permitted target. Do not use the tool against systems without permission. The TLS connection uses the operating system/Python trust configuration, hostname verification, a bounded socket timeout, and the runtime's secure TLS defaults. Failed connections are reported as unsuccessful observations, not proof of insecurity. It does not enumerate every protocol, cipher, certificate chain or key establishment algorithm.
+The example host is a placeholder for your own permitted target. Do not use the tool against systems without permission. The TLS connection uses the operating system/Python trust configuration, hostname verification, a cooperative shared connection deadline and at most four address attempts (system DNS resolution may exceed the deadline), and the runtime's secure TLS defaults. Failed connections are reported as unsuccessful observations, not proof of insecurity. It does not enumerate every protocol, cipher, certificate chain or key establishment algorithm.
 
-Observe one SSH-2 service that you are authorised to assess (Stage 1: advertised transport metadata only, no authentication or key exchange):
+Observe one SSH-2 service that you are authorised to assess (Stage 1: advertised transport metadata only, no authentication, key exchange or host-key verification):
 
 ```bash
 crypto-guard ssh example.com --port 22 --authorized
@@ -55,7 +57,7 @@ Run extended verified TLS discovery (`0.2-tls-extended`) with optional bounded T
 crypto-guard tls-extended example.com --port 443 --probe-versions --probe-ciphers --authorized
 ```
 
-The existing `crypto-guard tls` command remains unchanged. Extended TLS resolves the target once, pins all probes to the baseline socket address while preserving SNI/hostname verification, enforces `MAX_BASELINE_CONNECT_ATTEMPTS=4`, `MAX_TOTAL_CONNECT_ATTEMPTS=12`, and `MAX_TOTAL_PROBES=12` under a shared monotonic deadline, and stops immediately if baseline verification fails.
+Both TLS commands refuse TLS key logging configuration and require certificate and hostname verification. Extended TLS resolves the target once, pins all probes to the baseline socket address while preserving SNI/hostname verification, enforces `MAX_BASELINE_CONNECT_ATTEMPTS=4`, `MAX_TOTAL_CONNECT_ATTEMPTS=12`, and `MAX_TOTAL_PROBES=12` under a shared monotonic deadline, and stops immediately if baseline verification fails.
 
 Discover public X.509 certificate metadata in an explicitly selected local directory on Linux or macOS (Phase 1C-A1, `0.2-local-certificates`):
 
@@ -64,7 +66,7 @@ crypto-guard certificates-local /path/to/public-certs --authorized --confirm-loc
 crypto-guard certificates-local /path/to/public-certs --authorized --confirm-local --recursive --include-paths
 ```
 
-Phase 1C-A1 supports Linux and macOS only using descriptor-relative no-follow traversal (`dir_fd`, `O_NOFOLLOW`, `O_DIRECTORY`, `O_NONBLOCK`); Windows and unsupported runtimes fail safely before traversal. Resource limits: 1,000 entries, 500 open attempts, depth 4 (recursive), 1 MiB/file, 32 MiB aggregate read, 100 certs/bundle, 500 parse attempts/occurrences, 30s cooperative work budget, and 1,792 KiB serialized output. `--include-paths` emits validated relative paths in raw output only and is always stripped during inventory ingestion and `shareable` export.
+Supply an absolute real path without symlink components. On macOS, use `cd /path/to/public-certs && pwd -P` to obtain the real path (for example `/private/var/...` rather than `/var/...`). Phase 1C-A1 supports Linux and macOS only using descriptor-relative no-follow traversal (`dir_fd`, `O_NOFOLLOW`, `O_DIRECTORY`, `O_NONBLOCK`); Windows and unsupported runtimes fail safely before traversal. Resource limits: 1,000 entries, 500 open attempts, depth 4 (recursive), 1 MiB/file, 32 MiB aggregate read, 100 certs/bundle, 500 parse attempts/occurrences, 30s cooperative work budget, and 1,792 KiB serialized output. `--include-paths` emits validated relative paths in raw output only and is always stripped during inventory ingestion and `shareable` export.
 
 Merge operator-selected collector JSON snapshots offline into a unified `0.2-inventory` view:
 
@@ -73,7 +75,7 @@ crypto-guard inventory reports/cert.json reports/tls.json reports/ssh.json --pro
 crypto-guard inventory reports/cert.json reports/tls.json --profile shareable --scope "Internal pilot"
 ```
 
-The `shareable` profile builds an allowlisted export with fresh random export-local identifiers across all six collections, pseudonymises unknown/vendor algorithm names, and omits hostnames, IPs, banners, fingerprints, free text, URLs, and declared scope descriptions. Shareable outputs remain potentially sensitive and are not guaranteed anonymous. Offline JSON imports never confer independent verification or authentication status.
+The `shareable` profile builds an allowlisted export with fresh random export-local identifiers across all six collections, pseudonymises unknown/vendor algorithm names, and omits hostnames, IPs, banners, fingerprints, free text, URLs, declared scope descriptions, ports and all timestamps including certificate validity dates. Collection ordering uses fresh random export IDs only. Shareable outputs remain potentially sensitive and are not guaranteed anonymous. Offline JSON imports never confer independent verification or authentication status. Their findings and observation confidence are labelled imported claims, and SSH algorithm classifications are recomputed from the supplied advertised lists.
 
 The tool writes JSON to standard output. Redirect it only to an approved, access-controlled location:
 
