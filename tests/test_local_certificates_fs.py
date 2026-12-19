@@ -216,6 +216,39 @@ class LocalCertificatesFSTest(unittest.TestCase):
             b2.add_record(snap_vanished)
             verify_referential_integrity(b2.build())
 
+    def test_unbuffered_os_read_never_reads_past_cap_when_file_grows(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            p = root / "grow.pem"
+            p.write_bytes(b"A")  # 1 byte at pre-open/initial fstat
+
+            real_read = os.read
+            consumed = {"bytes": 0, "grew": False}
+
+            def growing_read(fd, n):
+                if not consumed["grew"]:
+                    consumed["grew"] = True
+                    # Grow file to 64 bytes immediately before os.read()!
+                    p.write_bytes(b"A" * 64)
+                chunk = real_read(fd, n)
+                consumed["bytes"] += len(chunk)
+                return chunk
+
+            with (
+                patch("crypto_guard.local_certificates.MAX_TOTAL_BYTES_READ", 8),
+                patch("crypto_guard.local_certificates.os.read", side_effect=growing_read),
+            ):
+                snap = discover_local_certificates(root)
+
+            # read_cap = min(1 + 1, MAX_FILE_BYTES + 1) = 2; unbuffered os.read()
+            # MUST consume at most 2 bytes (and strictly <= budget of 8), never 64.
+            self.assertLessEqual(consumed["bytes"], 2)
+            self.assertLessEqual(consumed["bytes"], 8)
+            self.assertEqual(snap["coverage"]["bytes_read"], consumed["bytes"])
+            self.assertEqual(snap["coverage"]["outcome_counts"]["changed_during_read"], 1)
+            self.assertEqual(snap["status"], "partial")
+            InventoryBuilder().add_record(snap)
+
 
 if __name__ == "__main__":
     unittest.main()

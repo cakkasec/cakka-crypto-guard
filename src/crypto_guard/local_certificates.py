@@ -814,10 +814,22 @@ def discover_local_certificates(
                         set_stop("byte_limit")
                         return
 
-                    with os.fdopen(file_fd, "rb", closefd=False) as handle:
-                        data = handle.read(read_cap)
-                    bytes_this_file = len(data)
-                    total_bytes_read += bytes_this_file
+                    chunks = bytearray()
+                    remaining_file = read_cap
+                    while remaining_file > 0:
+                        remaining_total = MAX_TOTAL_BYTES_READ - total_bytes_read
+                        if remaining_total <= 0:
+                            break
+                        ask = min(remaining_file, remaining_total)
+                        chunk = os.read(file_fd, ask)
+                        if not chunk:
+                            break
+                        chunks.extend(chunk)
+                        chunk_len = len(chunk)
+                        bytes_this_file += chunk_len
+                        total_bytes_read += chunk_len
+                        remaining_file -= chunk_len
+                    data = bytes(chunks)
 
                     st_after = os.fstat(file_fd)
                     post_parent_st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)

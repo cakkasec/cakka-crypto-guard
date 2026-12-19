@@ -1029,6 +1029,11 @@ def _validate_local_certificates_record(record: dict[str, Any]) -> dict[str, Any
         if not isinstance(certs, list) or len(certs) > MAX_CERTS_PER_BUNDLE:
             raise DiscoveryError("entry.certificates must be a bounded list.")
 
+        if not open_att and (ebytes != 0 or eparses != 0):
+            raise DiscoveryError("Unopened entry must not report bytes read or parse attempts.")
+        if eparses > 0 and ebytes == 0:
+            raise DiscoveryError("Parse attempts require non-zero bytes read.")
+
         if outcome == "observed":
             if not open_att or ebytes <= 0 or not certs or eparses != len(certs):
                 raise DiscoveryError("observed entry has inconsistent work counters or certificates.")
@@ -1040,8 +1045,13 @@ def _validate_local_certificates_record(record: dict[str, Any]) -> dict[str, Any
                 raise DiscoveryError("Directory entry must not report file open, read, or parse work.")
         elif outcome in INTENTIONAL_EXCLUSIONS and (ebytes != 0 or eparses != 0):
             raise DiscoveryError("Excluded entry must not report bytes read or parse attempts.")
-        elif outcome == "omitted_output_budget" and rel_path is not None:
-            raise DiscoveryError("omitted_output_budget entry must not include relative_path.")
+        elif outcome in {"invalid_format", "bundle_too_large", "metadata_unsupported", "omitted_output_budget"}:
+            if not open_att or ebytes <= 0:
+                raise DiscoveryError(f"{outcome} entry requires an opened file with bytes read.")
+            if outcome == "omitted_output_budget" and rel_path is not None:
+                raise DiscoveryError("omitted_output_budget entry must not include relative_path.")
+        elif outcome == "file_too_large" and eparses != 0:
+            raise DiscoveryError("file_too_large entry must not report parse attempts.")
 
         for occ in certs:
             if not isinstance(occ, dict):
@@ -2527,14 +2537,30 @@ def verify_referential_integrity(inventory: dict[str, Any]) -> None:
         if not ok:
             raise DiscoveryError("Referential integrity error: relationship provenance mismatch.")
 
-    # Require exactly one contains_public_certificate edge per successful local
-    # certificate occurrence, and zero for scan summaries and failures.
+    # Determine whether a local_certificates observation is a successful
+    # certificate occurrence independently of certificate_asset_id so removing
+    # BOTH the binding and its edge is always rejected on local & shareable graphs.
     for obs_id, count in contains_edge_counts.items():
-        expected = 1 if obs_by_id[obs_id].get("certificate_asset_id") is not None else 0
-        if count != expected:
-            raise DiscoveryError(
-                "Referential integrity error: contains_public_certificate edge count mismatch."
-            )
+        obs = obs_by_id[obs_id]
+        is_occurrence = (
+            obs.get("observation_completeness") == "single_certificate"
+            and obs.get("status") == "observed"
+        )
+        asset_id = obs.get("certificate_asset_id")
+        if is_occurrence:
+            if (
+                asset_id not in assets_by_id
+                or assets_by_id[asset_id].get("asset_type") != "certificate"
+                or count != 1
+            ):
+                raise DiscoveryError(
+                    "Referential integrity error: successful local occurrence missing certificate binding or edge."
+                )
+        else:
+            if asset_id is not None or count != 0:
+                raise DiscoveryError(
+                    "Referential integrity error: non-occurrence local observation must not bind a certificate."
+                )
 
 
 def _allow_value(value: Any, allowed: frozenset[str], fallback: str | None) -> str | None:

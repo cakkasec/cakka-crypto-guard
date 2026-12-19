@@ -312,6 +312,62 @@ class LocalCertificatesTest(unittest.TestCase):
                 _validate_raw_root_path(bad)
         self.assertEqual(_validate_raw_root_path("/tmp/certs/"), ["tmp", "certs"])
 
+    def test_contradictory_work_counters_and_stripped_occurrence_binding(self):
+        # 1. candidate_open_attempted=False with bytes_read > 0 rejected.
+        r1 = sample_local_snapshot()
+        r1["entries"][0].update({
+            "outcome": "inaccessible",
+            "candidate_open_attempted": False,
+            "bytes_read": 5,
+            "certificate_parse_attempts": 0,
+            "certificates": [],
+        })
+        r1["coverage"]["outcome_counts"]["observed"] = 0
+        r1["coverage"]["outcome_counts"]["inaccessible"] = 1
+        r1["coverage"]["candidate_open_attempts"] = 0
+        r1["coverage"]["bytes_read"] = 5
+        r1["coverage"]["certificate_parse_attempts"] = 0
+        r1["coverage"]["certificate_occurrences"] = 0
+        r1["status"] = "partial"
+        r1["observation_completeness"] = "incomplete"
+        with self.assertRaises(DiscoveryError):
+            InventoryBuilder().add_record(r1)
+
+        # 2. certificate_parse_attempts > 0 with bytes_read == 0 rejected.
+        r2 = sample_local_snapshot()
+        r2["entries"][0].update({
+            "outcome": "invalid_format",
+            "candidate_open_attempted": True,
+            "bytes_read": 0,
+            "certificate_parse_attempts": 1,
+            "certificates": [],
+        })
+        r2["coverage"]["outcome_counts"]["observed"] = 0
+        r2["coverage"]["outcome_counts"]["invalid_format"] = 1
+        r2["coverage"]["bytes_read"] = 0
+        r2["coverage"]["certificate_parse_attempts"] = 1
+        r2["coverage"]["certificate_occurrences"] = 0
+        r2["status"] = "partial"
+        r2["observation_completeness"] = "incomplete"
+        with self.assertRaises(DiscoveryError):
+            InventoryBuilder().add_record(r2)
+
+        # 3. Removing BOTH certificate_asset_id AND contains_public_certificate edge
+        # must fail integrity on BOTH local and shareable graphs.
+        b_ok = InventoryBuilder()
+        b_ok.add_record(sample_local_snapshot())
+        inv_ok = b_ok.build()
+        for graph in (inv_ok, export_inventory(inv_ok, profile="shareable")):
+            tampered = copy.deepcopy(graph)
+            for o in tampered["observations"]:
+                if o.get("observation_completeness") == "single_certificate":
+                    o["certificate_asset_id"] = None
+            tampered["relationships"] = [
+                rel for rel in tampered["relationships"] if rel["relation"] != "contains_public_certificate"
+            ]
+            with self.assertRaises(DiscoveryError):
+                verify_referential_integrity(tampered)
+
 
 if __name__ == "__main__":
     unittest.main()
