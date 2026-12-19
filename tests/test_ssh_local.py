@@ -60,6 +60,7 @@ class LocalSSHFixtureTest(unittest.TestCase):
         finally:
             thread.join(5)
         self.assertFalse(errors)
+        self.assertEqual(res["source"]["connected_address"], "127.0.0.1")
         self.assertEqual(res["status"], "observed")
         self.assertEqual(res["observation_completeness"], "banner_and_kexinit")
         self.assertEqual(res["ssh"]["protocol_version"], "2.0")
@@ -128,6 +129,22 @@ class LocalSSHFixtureTest(unittest.TestCase):
         self.assertFalse(errors)
         self.assertEqual(res["status"], "partial")
         self.assertTrue(any("unexpected SSH message type (99)" in lim for lim in res["limitations"]))
+
+    def test_partial_observation_on_unsupported_protocol_version(self):
+        def handler(conn):
+            conn.sendall(b"SSH-3.0-FutureProto\r\n")
+
+        port, thread, errors = _run_fixture(handler)
+        try:
+            res = inspect_ssh("127.0.0.1", port, timeout=3.0)
+        finally:
+            thread.join(5)
+        self.assertFalse(errors)
+        self.assertEqual(res["status"], "partial")
+        self.assertEqual(res["observation_completeness"], "identification_only")
+        self.assertFalse(res["authenticated"])
+        self.assertIsNone(res["ssh"]["advertised_algorithms"])
+        self.assertIn("SSH_PROTOCOL_UNSUPPORTED_VERSION", [f["rule_id"] for f in res["findings"]])
 
     def test_partial_observation_on_ssh1_only(self):
         def handler(conn):

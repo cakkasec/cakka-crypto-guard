@@ -13,10 +13,13 @@ from unittest.mock import patch
 from crypto_guard.cli import main
 from crypto_guard.core import DiscoveryError
 from crypto_guard.ssh import (
+    MAX_ALGORITHM_NAME_BYTES,
+    MAX_CONNECT_ATTEMPTS,
     MAX_ID_LINE_BYTES,
     MAX_SSH_PACKET_BYTES,
     SSH_MSG_KEXINIT,
     SSH_RULES_VERSION,
+    _connect_with_deadline,
     assess_ssh_observation,
     inspect_ssh,
     parse_identification_line,
@@ -197,6 +200,66 @@ class SSHParserTest(unittest.TestCase):
         with self.assertRaises(DiscoveryError):
             parse_kexinit(build_kexinit_payload(kex=["bad algo"]))
 
+    def test_kexinit_semantic_rules_and_rfc4251_name_length(self):
+        # Empty mandatory lists must be rejected.
+        mandatory_kwargs = (
+            "kex",
+            "host_keys",
+            "enc_c2s",
+            "enc_s2c",
+            "mac_c2s",
+            "mac_s2c",
+            "comp_c2s",
+            "comp_s2c",
+        )
+        for field in mandatory_kwargs:
+            with self.subTest(empty_field=field):
+                with self.assertRaises(DiscoveryError):
+                    parse_kexinit(build_kexinit_payload(**{field: []}))
+
+        # KEX list containing ONLY protocol extension indicators must be rejected.
+        with self.assertRaises(DiscoveryError):
+            parse_kexinit(build_kexinit_payload(kex=["ext-info-s", "kex-strict-s-v00@openssh.com"]))
+
+        # Empty language lists are permitted.
+        parsed_empty_lang = parse_kexinit(build_kexinit_payload(lang_c2s=[], lang_s2c=[]))
+        self.assertEqual(parsed_empty_lang["languages_client_to_server"], [])
+        self.assertEqual(parsed_empty_lang["languages_server_to_client"], [])
+
+        # RFC 4251 §6: max algorithm identifier length is 64 chars.
+        self.assertEqual(MAX_ALGORITHM_NAME_BYTES, 64)
+        valid_64 = "a" * 64
+        parsed_64 = parse_kexinit(build_kexinit_payload(kex=[valid_64]))
+        self.assertEqual(parsed_64["advertised_algorithms"]["kex_algorithms"], [valid_64])
+        invalid_65 = "a" * 65
+        with self.assertRaises(DiscoveryError):
+            parse_kexinit(build_kexinit_payload(kex=[invalid_65]))
+
+    def test_deprecated_only_classical_kex_is_classical_only_not_unknown(self):
+        payload = build_kexinit_payload(
+            kex=["diffie-hellman-group14-sha1", "diffie-hellman-group1-sha1"],
+            host_keys=["ssh-rsa"],
+            enc_c2s=["aes256-ctr"],
+            enc_s2c=["aes256-ctr"],
+            mac_c2s=["hmac-sha2-256"],
+            mac_s2c=["hmac-sha2-256"],
+            comp_c2s=["none"],
+            comp_s2c=["none"],
+        )
+        findings, assessment = assess_ssh_observation("2.0", parse_kexinit(payload))
+        self.assertEqual(assessment["pqc_kex_signal"], "classical_only_advertised")
+        by_id = {f["rule_id"]: f for f in findings}
+        self.assertIn("SSH_ADV_WEAK_KEX", by_id)
+        self.assertIn("SSH_ADV_LEGACY_KEX", by_id)
+        self.assertIn("SSH_PQC_NO_HYBRID_KEX_ADVERTISED", by_id)
+
+    def test_unknown_kex_without_hybrid_remains_unknown(self):
+        payload = build_kexinit_payload(
+            kex=["curve25519-sha256", "vendor-future-kex@example.invalid"],
+        )
+        _findings, assessment = assess_ssh_observation("2.0", parse_kexinit(payload))
+        self.assertEqual(assessment["pqc_kex_signal"], "unknown")
+
     def test_assessment_distinguishes_weakness_pqc_extension_and_unknown(self):
         payload = build_kexinit_payload(
             kex=["diffie-hellman-group1-sha1", "mlkem768x25519-sha256", "mystery-kex@example.invalid", "kex-strict-s-v00@openssh.com"],
@@ -221,7 +284,12 @@ class SSHParserTest(unittest.TestCase):
         self.assertIn("SSH_ADV_WEAK_CIPHER", by_id)
         self.assertIn("SSH_ADV_LEGACY_CBC_CIPHER", by_id)
         self.assertIn("SSH_ADV_WEAK_MAC", by_id)
-        self.assertIn("SSH_ADV_LEGACY_MAC", by_id)
+        self.assertIn("RFC 6151", by_id["SSH_ADV_WEAK_MAC"]["reference"])
+        self.assertNotIn("RFC 8758", by_id["SSH_ADV_WEAK_MAC"]["reference"])
+        self.assertIn("SSH_ADV_LEGACY_MAC_POLICY", by_id)
+        self.assertEqual(by_id["SSH_ADV_LEGACY_MAC_POLICY"]["reference_basis"], "cakka_security_policy")
+        self.assertIn("do not represent a demonstrated break of HMAC-SHA1", by_id["SSH_ADV_LEGACY_MAC_POLICY"]["detail"])
+        self.assertIn("RFC 8758", by_id["SSH_ADV_WEAK_CIPHER"]["reference"])
         self.assertIn("SSH_ADV_PREAUTH_COMPRESSION", by_id)
         self.assertIn("SSH_EXT_STRICT_KEX_PRESENT", by_id)
         self.assertEqual(by_id["SSH_EXT_STRICT_KEX_PRESENT"]["category"], "protocol_signal")
@@ -269,9 +337,73 @@ class SSHParserTest(unittest.TestCase):
             collector.assert_not_called()
 
     def test_connection_failure_is_safe(self):
-        with patch("crypto_guard.ssh.socket.create_connection", side_effect=OSError("secret host detail")):
+        with patch("crypto_guard.ssh.socket.getaddrinfo", side_effect=OSError("secret host detail")):
             with self.assertRaisesRegex(DiscoveryError, "SSH connection failed"):
                 inspect_ssh("example.com", 22)
+
+    def test_multi_address_shared_deadline_and_attempt_cap(self):
+        fake_addrs = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", (f"198.51.100.{i}", 22))
+            for i in range(1, 7)
+        ]
+        clock = {"now": 100.0}
+        timeouts_seen: list[float] = []
+
+        class SlowFailSocket:
+            def __init__(self, *_args):
+                self._timeout = None
+
+            def settimeout(self, t):
+                self._timeout = t
+                timeouts_seen.append(t)
+
+            def connect(self, _addr):
+                # Simulate spending 0.3s per connect attempt.
+                clock["now"] += 0.3
+                raise OSError("timed out")
+
+            def close(self):
+                pass
+
+        with (
+            patch("crypto_guard.ssh.socket.getaddrinfo", return_value=fake_addrs),
+            patch("crypto_guard.ssh.socket.socket", side_effect=SlowFailSocket),
+            patch("crypto_guard.ssh.time.monotonic", side_effect=lambda: clock["now"]),
+        ):
+            with self.assertRaises(DiscoveryError):
+                _connect_with_deadline("example.com", 22, clock["now"] + 0.5)
+
+        # At 0.3s per attempt with 0.5s deadline, only 2 attempts occur:
+        # 1st with 0.5s remaining, 2nd with ~0.2s remaining, 3rd skipped.
+        self.assertEqual(len(timeouts_seen), 2)
+        self.assertAlmostEqual(timeouts_seen[0], 0.5, places=3)
+        self.assertAlmostEqual(timeouts_seen[1], 0.2, places=3)
+
+        # Also verify MAX_CONNECT_ATTEMPTS cap when attempts fail immediately.
+        fast_attempts = 0
+
+        class FastFailSocket:
+            def __init__(self, *_args):
+                pass
+
+            def settimeout(self, _t):
+                pass
+
+            def connect(self, _addr):
+                nonlocal fast_attempts
+                fast_attempts += 1
+                raise OSError("refused")
+
+            def close(self):
+                pass
+
+        with (
+            patch("crypto_guard.ssh.socket.getaddrinfo", return_value=fake_addrs),
+            patch("crypto_guard.ssh.socket.socket", side_effect=FastFailSocket),
+        ):
+            with self.assertRaises(DiscoveryError):
+                _connect_with_deadline("example.com", 22, time.monotonic() + 5.0)
+        self.assertEqual(fast_attempts, MAX_CONNECT_ATTEMPTS)
 
     def test_cli_ssh_error_does_not_leak_details(self):
         stderr = io.StringIO()

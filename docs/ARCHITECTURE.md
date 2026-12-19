@@ -31,6 +31,7 @@ Explicit operator scope -> collector -> metadata normalisation -> preliminary as
 | Limit | Value | Origin |
 | --- | --- | --- |
 | Identification string max length | `255` bytes (incl. CR LF) | RFC 4253 §4.2 |
+| Max algorithm identifier length | `64` characters | RFC 4251 §6 |
 | Minimum packet alignment | `(4 + packet_length) % 8 == 0` | RFC 4253 §6 |
 | Minimum padding length | `>= 4` bytes | RFC 4253 §6 |
 | Minimum required accepted packet size | `>= 35000` bytes | RFC 4253 §6.1 (project cap `65536` satisfies this) |
@@ -38,7 +39,7 @@ Explicit operator scope -> collector -> metadata normalisation -> preliminary as
 | Max binary packet length | `65536` bytes | Project-specific safety limit (memory bound) |
 | Max name-list byte length | `16384` bytes | Project-specific safety limit (allocation bound) |
 | Max algorithms per name-list | `256` entries | Project-specific safety limit (allocation bound) |
-| Max single algorithm name length | `128` bytes | Project-specific safety limit (allocation bound) |
+| Max TCP connect attempts per host | `4` resolved addresses | Project-specific safety limit (shared monotonic deadline) |
 | Socket timeout / deadline | `0.5–30.0` seconds (default `5.0`) | Project-specific safety limit (note: `getaddrinfo` DNS may block longer) |
 
 ## Next architecture increments

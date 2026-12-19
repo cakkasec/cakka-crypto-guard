@@ -10,7 +10,7 @@ IT and security teams, particularly resource-constrained organisations in Myanma
 
 ## Getting started
 
-Requires Python 3.11 or later. Installation may require network access to obtain the Python dependency. Scans are local except for an explicit TLS connection; no vendor account is needed.
+Requires Python 3.11 or later. Installation may require network access to obtain the Python dependency. Scans are local except for explicitly authorised TLS or SSH connections; no vendor account is needed.
 
 ```bash
 git clone https://github.com/cakkasec/cakka-crypto-guard.git

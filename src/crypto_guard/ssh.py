@@ -17,14 +17,18 @@ from . import __version__
 from .core import DiscoveryError, validate_host
 
 CLIENT_ID_STRING = b"SSH-2.0-CakkaCryptoGuard_0.1\r\n"
-SSH_RULES_VERSION = "2026.12.1"
+SSH_RULES_VERSION = "2026.12.2"
 
-MAX_ID_LINE_BYTES = 255
+# RFC-mandated limits:
+MAX_ID_LINE_BYTES = 255          # RFC 4253 §4.2
+MAX_ALGORITHM_NAME_BYTES = 64    # RFC 4251 §6
+
+# Project-specific parser and network safety limits:
 MAX_PRE_BANNER_LINES = 8
-MAX_SSH_PACKET_BYTES = 65536
+MAX_SSH_PACKET_BYTES = 65536     # Exceeds RFC 4253 §6.1 minimum of 35000 bytes
 MAX_NAME_LIST_BYTES = 16384
 MAX_ALGORITHMS_PER_LIST = 256
-MAX_ALGORITHM_NAME_BYTES = 128
+MAX_CONNECT_ATTEMPTS = 4
 
 MIN_TIMEOUT_SECONDS = 0.5
 MAX_TIMEOUT_SECONDS = 30.0
@@ -63,7 +67,8 @@ KNOWN_PROTOCOL_EXTENSIONS: dict[str, dict[str, str]] = {
 
 # Source-backed algorithm classifications for Stage 1 advertised lists.
 # Algorithms not present here MUST remain classified as "unknown".
-# Sources: RFC 10042, RFC 9142, RFC 8758, RFC 8268, RFC 8332, NIST IR 8547 (final Oct 2026).
+# References distinguish standards requirements, deprecated standards,
+# confirmed weaknesses, and Cakka Security recommended policy.
 KEX_CLASSIFICATIONS: dict[str, dict[str, str]] = {
     # Hybrid post-quantum KEX (classical + PQ, RFC 10042 / FIPS 203)
     "mlkem768x25519-sha256": {
@@ -84,14 +89,14 @@ KEX_CLASSIFICATIONS: dict[str, dict[str, str]] = {
     "sntrup761x25519-sha512": {
         "status": "acceptable_hybrid_pqc",
         "pqc_signal": "hybrid_pqc",
-        "reference": "OpenSSH hybrid KEX (not FIPS 203)",
+        "reference": "OpenSSH hybrid KEX (non-FIPS 203 PQ component)",
     },
     "sntrup761x25519-sha512@openssh.com": {
         "status": "acceptable_hybrid_pqc",
         "pqc_signal": "hybrid_pqc",
-        "reference": "OpenSSH hybrid KEX (not FIPS 203)",
+        "reference": "OpenSSH hybrid KEX (non-FIPS 203 PQ component)",
     },
-    # Modern classical KEX (RFC 9142 MAY/SHOULD/MUST)
+    # Modern classical KEX (RFC 9142)
     "curve25519-sha256": {
         "status": "acceptable_classical",
         "pqc_signal": "classical_quantum_vulnerable",
@@ -127,6 +132,11 @@ KEX_CLASSIFICATIONS: dict[str, dict[str, str]] = {
         "pqc_signal": "classical_quantum_vulnerable",
         "reference": "RFC 9142 / RFC 8268",
     },
+    "diffie-hellman-group15-sha512": {
+        "status": "acceptable_classical",
+        "pqc_signal": "classical_quantum_vulnerable",
+        "reference": "RFC 8268",
+    },
     "diffie-hellman-group16-sha512": {
         "status": "acceptable_classical",
         "pqc_signal": "classical_quantum_vulnerable",
@@ -142,7 +152,7 @@ KEX_CLASSIFICATIONS: dict[str, dict[str, str]] = {
         "pqc_signal": "classical_quantum_vulnerable",
         "reference": "RFC 9142 / RFC 4419",
     },
-    # Deprecated / weak KEX (RFC 9142 SHOULD NOT / MUST NOT)
+    # Deprecated / weak classical KEX (RFC 9142 SHOULD NOT / MUST NOT)
     "diffie-hellman-group1-sha1": {
         "status": "weak_deprecated",
         "pqc_signal": "classical_quantum_vulnerable",
@@ -157,11 +167,6 @@ KEX_CLASSIFICATIONS: dict[str, dict[str, str]] = {
         "status": "legacy_deprecated",
         "pqc_signal": "classical_quantum_vulnerable",
         "reference": "RFC 9142 §3.1 (SHOULD NOT)",
-    },
-    "diffie-hellman-group15-sha512": {
-        "status": "acceptable_classical",
-        "pqc_signal": "classical_quantum_vulnerable",
-        "reference": "RFC 8268",
     },
 }
 
@@ -206,60 +211,161 @@ HOST_KEY_CLASSIFICATIONS: dict[str, dict[str, str]] = {
     "ssh-rsa": {
         "status": "legacy_deprecated",
         "pqc_signal": "classical_quantum_vulnerable",
-        "reference": "RFC 8332 / RFC 8758 (SHA-1 signature)",
+        "reference": "RFC 8332 / NIST SP 800-131A Rev. 2 (SHA-1 signature deprecation)",
         "note": "Signature algorithm name only; does not verify RSA host key size or key strength.",
     },
     "ssh-dss": {
         "status": "weak_deprecated",
         "pqc_signal": "classical_quantum_vulnerable",
-        "reference": "RFC 9142 / OpenSSH DSA deprecation",
+        "reference": "RFC 9142 / NIST SP 800-131A Rev. 2 / OpenSSH DSA deprecation",
     },
 }
 
 ENCRYPTION_CLASSIFICATIONS: dict[str, dict[str, str]] = {
-    "chacha20-poly1305@openssh.com": {"status": "recommended", "reference": "OpenSSH AEAD"},
-    "aes256-gcm@openssh.com": {"status": "recommended", "reference": "RFC 5647 / OpenSSH AEAD"},
-    "aes128-gcm@openssh.com": {"status": "recommended", "reference": "RFC 5647 / OpenSSH AEAD"},
+    "chacha20-poly1305@openssh.com": {
+        "status": "recommended",
+        "reference": "OpenSSH AEAD / Cakka Security policy",
+    },
+    "aes256-gcm@openssh.com": {
+        "status": "recommended",
+        "reference": "RFC 5647 / OpenSSH AEAD / Cakka Security policy",
+    },
+    "aes128-gcm@openssh.com": {
+        "status": "recommended",
+        "reference": "RFC 5647 / OpenSSH AEAD / Cakka Security policy",
+    },
     "aes256-ctr": {"status": "acceptable_classical", "reference": "RFC 4344"},
     "aes192-ctr": {"status": "acceptable_classical", "reference": "RFC 4344"},
     "aes128-ctr": {"status": "acceptable_classical", "reference": "RFC 4344"},
-    "aes256-cbc": {"status": "legacy_cbc", "reference": "RFC 4253 (legacy CBC mode)"},
-    "aes192-cbc": {"status": "legacy_cbc", "reference": "RFC 4253 (legacy CBC mode)"},
-    "aes128-cbc": {"status": "legacy_cbc", "reference": "RFC 4253 (legacy CBC mode)"},
-    "3des-cbc": {"status": "weak_deprecated", "reference": "RFC 4253 / Sweet32 (64-bit block CBC)"},
-    "blowfish-cbc": {"status": "weak_deprecated", "reference": "Sweet32 (64-bit block CBC)"},
-    "cast128-cbc": {"status": "weak_deprecated", "reference": "Sweet32 (64-bit block CBC)"},
-    "arcfour": {"status": "weak_deprecated", "reference": "RFC 8758 (RC4 prohibited)"},
-    "arcfour128": {"status": "weak_deprecated", "reference": "RFC 8758 (RC4 prohibited)"},
-    "arcfour256": {"status": "weak_deprecated", "reference": "RFC 8758 (RC4 prohibited)"},
-    "none": {"status": "weak_deprecated", "reference": "RFC 4253 (unencrypted)"},
+    "aes256-cbc": {
+        "status": "legacy_cbc",
+        "reference": "RFC 4253 / Cakka Security policy (prefer AEAD or CTR+EtM)",
+    },
+    "aes192-cbc": {
+        "status": "legacy_cbc",
+        "reference": "RFC 4253 / Cakka Security policy (prefer AEAD or CTR+EtM)",
+    },
+    "aes128-cbc": {
+        "status": "legacy_cbc",
+        "reference": "RFC 4253 / Cakka Security policy (prefer AEAD or CTR+EtM)",
+    },
+    "3des-cbc": {
+        "status": "weak_deprecated",
+        "reference": "Sweet32 (CVE-2016-2183, 64-bit block) / OpenSSH deprecation",
+    },
+    "blowfish-cbc": {
+        "status": "weak_deprecated",
+        "reference": "Sweet32 (CVE-2016-2183, 64-bit block) / OpenSSH deprecation",
+    },
+    "cast128-cbc": {
+        "status": "weak_deprecated",
+        "reference": "Sweet32 (CVE-2016-2183, 64-bit block) / OpenSSH deprecation",
+    },
+    "arcfour": {
+        "status": "weak_deprecated",
+        "reference": "RFC 8758 (deprecating RC4 in SSH)",
+    },
+    "arcfour128": {
+        "status": "weak_deprecated",
+        "reference": "RFC 8758 (deprecating RC4 in SSH)",
+    },
+    "arcfour256": {
+        "status": "weak_deprecated",
+        "reference": "RFC 8758 (deprecating RC4 in SSH)",
+    },
+    "none": {
+        "status": "weak_deprecated",
+        "reference": "RFC 4253 (unencrypted transport)",
+    },
 }
 
 MAC_CLASSIFICATIONS: dict[str, dict[str, str]] = {
-    "hmac-sha2-256-etm@openssh.com": {"status": "recommended", "reference": "RFC 6668 / OpenSSH EtM"},
-    "hmac-sha2-512-etm@openssh.com": {"status": "recommended", "reference": "RFC 6668 / OpenSSH EtM"},
-    "umac-128-etm@openssh.com": {"status": "recommended", "reference": "OpenSSH EtM"},
+    "hmac-sha2-256-etm@openssh.com": {
+        "status": "recommended",
+        "reference": "RFC 6668 / OpenSSH EtM / Cakka Security policy",
+    },
+    "hmac-sha2-512-etm@openssh.com": {
+        "status": "recommended",
+        "reference": "RFC 6668 / OpenSSH EtM / Cakka Security policy",
+    },
+    "umac-128-etm@openssh.com": {
+        "status": "recommended",
+        "reference": "OpenSSH EtM / Cakka Security policy",
+    },
     "hmac-sha2-256": {"status": "acceptable_classical", "reference": "RFC 6668"},
     "hmac-sha2-512": {"status": "acceptable_classical", "reference": "RFC 6668"},
     "umac-128@openssh.com": {"status": "acceptable_classical", "reference": "OpenSSH"},
-    "hmac-sha1": {"status": "legacy_deprecated", "reference": "RFC 8758 (SHA-1 deprecation)"},
-    "hmac-sha1-etm@openssh.com": {"status": "legacy_deprecated", "reference": "RFC 8758 (SHA-1 deprecation)"},
-    "hmac-sha1-96": {"status": "weak_deprecated", "reference": "RFC 8758 (truncated SHA-1)"},
-    "hmac-sha1-96-etm@openssh.com": {"status": "weak_deprecated", "reference": "RFC 8758 (truncated SHA-1)"},
-    "hmac-md5": {"status": "weak_deprecated", "reference": "RFC 8758 (MD5 deprecated)"},
-    "hmac-md5-96": {"status": "weak_deprecated", "reference": "RFC 8758 (truncated MD5)"},
-    "hmac-md5-etm@openssh.com": {"status": "weak_deprecated", "reference": "RFC 8758 (MD5 deprecated)"},
-    "hmac-md5-96-etm@openssh.com": {"status": "weak_deprecated", "reference": "RFC 8758 (truncated MD5)"},
-    "umac-64@openssh.com": {"status": "legacy_deprecated", "reference": "64-bit MAC tag"},
-    "umac-64-etm@openssh.com": {"status": "legacy_deprecated", "reference": "64-bit MAC tag"},
-    "none": {"status": "weak_deprecated", "reference": "RFC 4253 (no integrity)"},
+    # Conservative migration policy: SHA-1 collision attacks do NOT represent a
+    # demonstrated break of HMAC-SHA1, so this is classified as policy-driven
+    # migration rather than a confirmed cryptographic break.
+    "hmac-sha1": {
+        "status": "legacy_migration_recommended",
+        "reference": "Cakka Security policy / RFC 6668 (no demonstrated break of HMAC-SHA1 itself)",
+    },
+    "hmac-sha1-etm@openssh.com": {
+        "status": "legacy_migration_recommended",
+        "reference": "Cakka Security policy / RFC 6668 (no demonstrated break of HMAC-SHA1 itself)",
+    },
+    "hmac-sha1-96": {
+        "status": "weak_deprecated",
+        "reference": "RFC 6668 / OpenSSH deprecation (96-bit truncated SHA-1 MAC)",
+    },
+    "hmac-sha1-96-etm@openssh.com": {
+        "status": "weak_deprecated",
+        "reference": "RFC 6668 / OpenSSH deprecation (96-bit truncated SHA-1 MAC)",
+    },
+    "hmac-md5": {
+        "status": "weak_deprecated",
+        "reference": "RFC 6151 / OpenSSH deprecation (MD5/HMAC-MD5)",
+    },
+    "hmac-md5-96": {
+        "status": "weak_deprecated",
+        "reference": "RFC 6151 / OpenSSH deprecation (96-bit truncated MD5 MAC)",
+    },
+    "hmac-md5-etm@openssh.com": {
+        "status": "weak_deprecated",
+        "reference": "RFC 6151 / OpenSSH deprecation (MD5/HMAC-MD5)",
+    },
+    "hmac-md5-96-etm@openssh.com": {
+        "status": "weak_deprecated",
+        "reference": "RFC 6151 / OpenSSH deprecation (96-bit truncated MD5 MAC)",
+    },
+    "umac-64@openssh.com": {
+        "status": "legacy_migration_recommended",
+        "reference": "Cakka Security policy (64-bit MAC tag; prefer 128-bit or SHA-2 EtM)",
+    },
+    "umac-64-etm@openssh.com": {
+        "status": "legacy_migration_recommended",
+        "reference": "Cakka Security policy (64-bit MAC tag; prefer 128-bit or SHA-2 EtM)",
+    },
+    "none": {
+        "status": "weak_deprecated",
+        "reference": "RFC 4253 (no integrity protection)",
+    },
 }
 
 COMPRESSION_CLASSIFICATIONS: dict[str, dict[str, str]] = {
-    "none": {"status": "recommended", "reference": "RFC 4253"},
-    "zlib@openssh.com": {"status": "acceptable_classical", "reference": "OpenSSH delayed compression"},
-    "zlib": {"status": "legacy_deprecated", "reference": "Pre-auth compression surface"},
+    "none": {"status": "recommended", "reference": "RFC 4253 / Cakka Security policy"},
+    "zlib@openssh.com": {
+        "status": "acceptable_classical",
+        "reference": "OpenSSH delayed compression",
+    },
+    "zlib": {
+        "status": "legacy_migration_recommended",
+        "reference": "Cakka Security policy (pre-auth compression surface; prefer none or zlib@openssh.com)",
+    },
 }
+
+_MANDATORY_KEXINIT_LISTS = (
+    "kex_algorithms",
+    "server_host_key_algorithms",
+    "encryption_algorithms_client_to_server",
+    "encryption_algorithms_server_to_client",
+    "mac_algorithms_client_to_server",
+    "mac_algorithms_server_to_client",
+    "compression_algorithms_client_to_server",
+    "compression_algorithms_server_to_client",
+)
 
 
 def validate_port(port: int) -> int:
@@ -288,9 +394,45 @@ def _remaining_timeout(deadline: float) -> float:
     return remaining
 
 
-def _sanitize_printable(raw: bytes, max_len: int = MAX_ID_LINE_BYTES) -> str:
-    text = raw[:max_len].decode("ascii", errors="replace")
-    return "".join(ch if 32 <= ord(ch) <= 126 else "?" for ch in text)
+def _connect_with_deadline(
+    host: str, port: int, deadline: float, max_attempts: int = MAX_CONNECT_ATTEMPTS
+) -> tuple[socket.socket, str]:
+    """Connect using a single shared monotonic deadline across resolved addresses.
+
+    Note: OS DNS resolution (socket.getaddrinfo) cannot be bounded reliably by
+    a Python socket timeout and may block longer than the requested deadline.
+    """
+    try:
+        addrinfo = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        raise DiscoveryError("SSH connection failed; no observation recorded.") from None
+
+    last_error: OSError | TimeoutError | None = None
+    for family, socktype, proto, _canonname, sockaddr in addrinfo[:max_attempts]:
+        try:
+            remaining = _remaining_timeout(deadline)
+        except TimeoutError as exc:
+            last_error = exc
+            break
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(family, socktype, proto)
+            sock.settimeout(remaining)
+            sock.connect(sockaddr)
+            peer = sock.getpeername()
+            peer_ip = str(peer[0]) if peer else str(sockaddr[0])
+            return sock, peer_ip
+        except OSError as exc:
+            last_error = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    if last_error is not None:
+        raise DiscoveryError("SSH connection failed; no observation recorded.") from None
+    raise DiscoveryError("SSH connection failed; no observation recorded.")
 
 
 def _recv_exact(sock: socket.socket, count: int, deadline: float) -> bytes:
@@ -406,8 +548,9 @@ def _parse_name_list(payload: bytes, offset: int) -> tuple[list[str], int]:
 def parse_kexinit(payload: bytes) -> dict:
     """Parse an RFC 4253 §7.1 SSH_MSG_KEXINIT payload.
 
-    Separates known protocol extension indicators (such as ext-info-s and
-    kex-strict-s-v00@openssh.com) from cryptographic key-exchange algorithms.
+    Enforces RFC 4253 non-empty mandatory algorithm lists, allows empty language
+    lists, enforces RFC 4251 §6 64-character identifier limit, and separates
+    known protocol extension indicators from cryptographic KEX algorithms.
     """
     if len(payload) < 1 + 16 + 40 + 1 + 4:
         raise DiscoveryError("Truncated SSH_MSG_KEXINIT payload.")
@@ -415,21 +558,15 @@ def parse_kexinit(payload: bytes) -> dict:
         raise DiscoveryError("Unexpected SSH message type; expected SSH_MSG_KEXINIT.")
     # Bytes 1..16 are the random cookie; parsed over and intentionally not retained.
     offset = 17
-    field_names = (
-        "kex_algorithms",
-        "server_host_key_algorithms",
-        "encryption_algorithms_client_to_server",
-        "encryption_algorithms_server_to_client",
-        "mac_algorithms_client_to_server",
-        "mac_algorithms_server_to_client",
-        "compression_algorithms_client_to_server",
-        "compression_algorithms_server_to_client",
+    field_names = _MANDATORY_KEXINIT_LISTS + (
         "languages_client_to_server",
         "languages_server_to_client",
     )
     parsed: dict[str, list[str]] = {}
     for name in field_names:
         values, offset = _parse_name_list(payload, offset)
+        if name in _MANDATORY_KEXINIT_LISTS and not values:
+            raise DiscoveryError(f"Mandatory SSH_MSG_KEXINIT list '{name}' is empty.")
         parsed[name] = values
     if offset + 5 != len(payload):
         raise DiscoveryError("Malformed trailing bytes in SSH_MSG_KEXINIT payload.")
@@ -454,6 +591,11 @@ def parse_kexinit(payload: bytes) -> dict:
             )
         else:
             kex_algorithms.append(entry)
+
+    if not kex_algorithms:
+        raise DiscoveryError(
+            "kex_algorithms contains only protocol extension indicators and no KEX algorithm."
+        )
 
     return {
         "advertised_algorithms": {
@@ -495,14 +637,16 @@ def assess_ssh_observation(
 ) -> tuple[list[dict], dict]:
     """Produce versioned, source-backed findings and classifications.
 
-    Distinguishes current cryptographic weaknesses from post-quantum migration
-    considerations and neutral protocol extension signals.
+    Distinguishes standards requirements, deprecated standards, confirmed
+    weaknesses, Cakka Security policy recommendations, post-quantum migration
+    considerations, and neutral protocol extension signals.
     """
     findings: list[dict] = []
 
     def add(
         rule_id: str,
         category: str,
+        reference_basis: str,
         severity: str,
         confidence: str,
         detail: str,
@@ -514,6 +658,7 @@ def assess_ssh_observation(
                 "rule_id": rule_id,
                 "rules_version": SSH_RULES_VERSION,
                 "category": category,
+                "reference_basis": reference_basis,
                 "severity": severity,
                 "confidence": confidence,
                 "detail": detail,
@@ -526,6 +671,7 @@ def assess_ssh_observation(
         add(
             "SSH_PROTOCOL_V1",
             "protocol_version",
+            "deprecated_standard",
             "high",
             "observed",
             "Peer advertised SSH-1.x protocol version only, which is deprecated and insecure.",
@@ -536,9 +682,21 @@ def assess_ssh_observation(
         add(
             "SSH_PROTOCOL_199_COMPAT",
             "protocol_version",
+            "standards_requirement",
             "medium",
             "observed",
             "Peer advertised SSH-1.99 compatibility mode; confirm SSH-1.x is disabled.",
+            protocol_version,
+            "RFC 4253 §4.2",
+        )
+    elif protocol_version != "2.0":
+        add(
+            "SSH_PROTOCOL_UNSUPPORTED_VERSION",
+            "protocol_version",
+            "standards_requirement",
+            "info",
+            "observed",
+            "Peer advertised an unsupported or unknown SSH protocol version; SSH-2 KEXINIT was not attempted.",
             protocol_version,
             "RFC 4253 §4.2",
         )
@@ -573,106 +731,116 @@ def assess_ssh_observation(
     )
     comp_classes = _classify_list(comp_all, COMPRESSION_CLASSIFICATIONS)
 
-    # Current cryptographic weaknesses / deprecations (advertised only).
+    # Current weaknesses / deprecated standards (advertised only).
     if kex_classes.get("weak_deprecated"):
         add(
             "SSH_ADV_WEAK_KEX",
             "current_weakness",
+            "standards_requirement",
             "high",
             "advertised",
-            "Peer advertised weak or prohibited key exchange algorithm(s); negotiation was not attempted.",
+            "Peer advertised prohibited key exchange algorithm(s); negotiation was not attempted.",
             kex_classes["weak_deprecated"],
-            "RFC 9142 §3.1",
+            "RFC 9142 §3.1 (MUST NOT)",
         )
     if kex_classes.get("legacy_deprecated"):
         add(
             "SSH_ADV_LEGACY_KEX",
             "current_weakness",
+            "deprecated_standard",
             "medium",
             "advertised",
-            "Peer advertised legacy SHA-1 key exchange algorithm(s); review deprecation per RFC 9142.",
+            "Peer advertised deprecated SHA-1 key exchange algorithm(s); review replacement per RFC 9142.",
             kex_classes["legacy_deprecated"],
-            "RFC 9142 §3.1",
+            "RFC 9142 §3.1 (SHOULD NOT)",
         )
 
     if host_key_classes.get("weak_deprecated"):
         add(
             "SSH_ADV_WEAK_HOST_KEY_ALG",
             "current_weakness",
+            "deprecated_standard",
             "high",
             "advertised",
             "Peer advertised deprecated host key algorithm(s) (e.g., ssh-dss); actual host key sizes were not probed.",
             host_key_classes["weak_deprecated"],
-            "RFC 9142",
+            "RFC 9142 / NIST SP 800-131A Rev. 2 / OpenSSH DSA deprecation",
         )
     if host_key_classes.get("legacy_deprecated"):
         add(
             "SSH_ADV_LEGACY_HOST_KEY_ALG",
             "current_weakness",
+            "deprecated_standard",
             "medium",
             "advertised",
-            "Peer advertised legacy host key algorithm(s) (e.g., ssh-rsa SHA-1); actual host key sizes were not probed.",
+            "Peer advertised legacy SHA-1 host key signature algorithm(s) (ssh-rsa); signature algorithm name does not verify actual RSA host key size or key strength.",
             host_key_classes["legacy_deprecated"],
-            "RFC 8332 / RFC 8758",
+            "RFC 8332 / NIST SP 800-131A Rev. 2 (SHA-1 signature deprecation)",
         )
 
     if enc_classes.get("weak_deprecated"):
         add(
             "SSH_ADV_WEAK_CIPHER",
             "current_weakness",
+            "confirmed_weakness",
             "high",
             "advertised",
-            "Peer advertised weak or prohibited encryption algorithm(s); negotiation was not attempted.",
+            "Peer advertised weak or deprecated encryption algorithm(s); negotiation was not attempted.",
             enc_classes["weak_deprecated"],
-            "RFC 8758 / RFC 4253",
+            "RFC 8758 (RC4) / Sweet32 CVE-2016-2183 (64-bit block CBC) / RFC 4253 (none)",
         )
     if enc_classes.get("legacy_cbc"):
         add(
             "SSH_ADV_LEGACY_CBC_CIPHER",
-            "current_weakness",
+            "policy_recommendation",
+            "cakka_security_policy",
             "low",
             "advertised",
-            "Peer advertised legacy CBC encryption mode(s); review whether AEAD or CTR alternatives suffice.",
+            "Peer advertised legacy CBC encryption mode(s); Cakka Security policy recommends preferring AEAD or CTR+EtM modes.",
             enc_classes["legacy_cbc"],
-            "RFC 4253 / RFC 4344",
+            "RFC 4253 / RFC 4344 / Cakka Security policy",
         )
 
     if mac_classes.get("weak_deprecated"):
         add(
             "SSH_ADV_WEAK_MAC",
             "current_weakness",
+            "deprecated_standard",
             "high",
             "advertised",
-            "Peer advertised weak or prohibited MAC algorithm(s); negotiation was not attempted.",
+            "Peer advertised deprecated MD5, truncated 96-bit SHA-1, or null MAC algorithm(s); negotiation was not attempted.",
             mac_classes["weak_deprecated"],
-            "RFC 8758",
+            "RFC 6151 (MD5/HMAC-MD5) / RFC 6668 / OpenSSH deprecation / RFC 4253 (none)",
         )
-    if mac_classes.get("legacy_deprecated"):
+    if mac_classes.get("legacy_migration_recommended"):
         add(
-            "SSH_ADV_LEGACY_MAC",
-            "current_weakness",
+            "SSH_ADV_LEGACY_MAC_POLICY",
+            "policy_recommendation",
+            "cakka_security_policy",
             "medium",
             "advertised",
-            "Peer advertised legacy SHA-1 or 64-bit MAC algorithm(s); review replacement.",
-            mac_classes["legacy_deprecated"],
-            "RFC 8758",
+            "Peer advertised HMAC-SHA1 or 64-bit UMAC algorithm(s). SHA-1 collision attacks do not represent a demonstrated break of HMAC-SHA1 itself; conservative migration to SHA-2 EtM is recommended under Cakka Security policy.",
+            mac_classes["legacy_migration_recommended"],
+            "Cakka Security policy / RFC 6668",
         )
 
-    if comp_classes.get("legacy_deprecated"):
+    if comp_classes.get("legacy_migration_recommended"):
         add(
             "SSH_ADV_PREAUTH_COMPRESSION",
-            "current_weakness",
+            "policy_recommendation",
+            "cakka_security_policy",
             "low",
             "advertised",
-            "Peer advertised non-delayed zlib compression; prefer none or zlib@openssh.com.",
-            comp_classes["legacy_deprecated"],
-            "RFC 4253 / OpenSSH delayed compression",
+            "Peer advertised non-delayed zlib compression; Cakka Security policy recommends none or zlib@openssh.com.",
+            comp_classes["legacy_migration_recommended"],
+            "RFC 4253 / OpenSSH delayed compression / Cakka Security policy",
         )
 
     # Protocol extension signals (explicitly NOT cryptographic algorithms).
     if "kex-strict-s-v00@openssh.com" in extensions:
         add(
             "SSH_EXT_STRICT_KEX_PRESENT",
+            "protocol_signal",
             "protocol_signal",
             "info",
             "advertised",
@@ -687,6 +855,7 @@ def assess_ssh_observation(
     else:
         add(
             "SSH_EXT_STRICT_KEX_ABSENT",
+            "protocol_signal",
             "protocol_signal",
             "info",
             "advertised",
@@ -703,6 +872,7 @@ def assess_ssh_observation(
         add(
             "SSH_EXT_INFO_PRESENT",
             "protocol_signal",
+            "protocol_signal",
             "info",
             "advertised",
             "Peer advertised RFC 8308 ext-info-s extension negotiation indicator.",
@@ -715,7 +885,11 @@ def assess_ssh_observation(
         kex_classes.get("recommended_hybrid_pqc", [])
         + kex_classes.get("acceptable_hybrid_pqc", [])
     )
-    classical_kex = kex_classes.get("acceptable_classical", [])
+    classical_kex = (
+        kex_classes.get("acceptable_classical", [])
+        + kex_classes.get("legacy_deprecated", [])
+        + kex_classes.get("weak_deprecated", [])
+    )
     unknown_kex = kex_classes.get("unknown", [])
 
     if hybrid_kex:
@@ -723,6 +897,7 @@ def assess_ssh_observation(
         add(
             "SSH_PQC_HYBRID_KEX_ADVERTISED",
             "pqc_consideration",
+            "pqc_migration_consideration",
             "info",
             "advertised",
             (
@@ -738,12 +913,14 @@ def assess_ssh_observation(
         add(
             "SSH_PQC_NO_HYBRID_KEX_ADVERTISED",
             "pqc_consideration",
+            "pqc_migration_consideration",
             "info",
             "advertised",
             (
-                "No recognised hybrid post-quantum KEX algorithm was advertised. "
-                "Classical algorithms remain acceptable where RFC 9142 permits, but "
-                "should be tracked for post-quantum migration planning."
+                "No recognised hybrid post-quantum KEX algorithm was advertised; only "
+                "recognised classical KEX algorithms were observed. Classical algorithms "
+                "permitted by RFC 9142 are not classified as currently insecure solely "
+                "due to quantum vulnerability, but should be tracked for PQC migration."
             ),
             classical_kex,
             "NIST IR 8547 (final Oct 2026)",
@@ -767,6 +944,7 @@ def assess_ssh_observation(
 def _build_ssh_result(
     host: str,
     port: int,
+    connected_address: str,
     now: datetime,
     id_info: dict[str, str | None],
     pre_banner_count: int,
@@ -817,7 +995,12 @@ def _build_ssh_result(
         "tool_version": __version__,
         "rules_version": SSH_RULES_VERSION,
         "observed_at": now.isoformat(),
-        "source": {"type": "ssh_endpoint", "host": host, "port": port},
+        "source": {
+            "type": "ssh_endpoint",
+            "host": host,
+            "port": port,
+            "connected_address": connected_address,
+        },
         "status": status,
         "observation_completeness": completeness,
         "authenticated": False,
@@ -837,9 +1020,10 @@ def inspect_ssh(
 ) -> dict:
     """Observe one explicitly authorised SSH endpoint (Stage 1 only).
 
-    Note: The overall observation deadline bounds socket connect/read/write
-    operations. Underlying OS DNS resolution inside socket.create_connection
-    (getaddrinfo) may block longer than timeout on some platforms.
+    Uses a single shared monotonic deadline across TCP connection attempts
+    (up to MAX_CONNECT_ATTEMPTS resolved addresses) and socket I/O. Underlying
+    OS DNS resolution (socket.getaddrinfo) may still block longer than the
+    requested timeout on some platforms.
     """
     host = validate_host(host)
     port = validate_port(port)
@@ -851,12 +1035,10 @@ def inspect_ssh(
         "Actual server host key sizes and fingerprints are unknown (no KEX performed).",
         "No authentication or server identity verification performed.",
         "OS DNS resolution (getaddrinfo) may block beyond the socket timeout deadline.",
+        "source.connected_address records the resolved peer IP and is sensitive infrastructure metadata.",
     ]
 
-    try:
-        sock = socket.create_connection((host, port), timeout=_remaining_timeout(deadline))
-    except OSError:
-        raise DiscoveryError("SSH connection failed; no observation recorded.") from None
+    sock, connected_address = _connect_with_deadline(host, port, deadline)
 
     id_info: dict[str, str | None] | None = None
     pre_banner_count = 0
@@ -873,12 +1055,18 @@ def inspect_ssh(
             ) from None
 
         proto = str(id_info["protocol_version"])
-        if proto.startswith("1.") and proto != "1.99":
+        if proto not in {"2.0", "1.99"}:
             status = "partial"
             completeness = "identification_only"
-            limitations.append(
-                "Peer advertised SSH-1.x only; SSH-2 SSH_MSG_KEXINIT was not attempted."
-            )
+            if proto.startswith("1."):
+                limitations.append(
+                    "Peer advertised SSH-1.x only; SSH-2 SSH_MSG_KEXINIT was not attempted."
+                )
+            else:
+                limitations.append(
+                    f"Peer advertised unsupported or unknown SSH protocol version ({proto}); "
+                    "SSH-2 SSH_MSG_KEXINIT was not attempted."
+                )
         else:
             try:
                 sock.settimeout(_remaining_timeout(deadline))
@@ -909,6 +1097,7 @@ def inspect_ssh(
     return _build_ssh_result(
         host=host,
         port=port,
+        connected_address=connected_address,
         now=now,
         id_info=id_info,
         pre_banner_count=pre_banner_count,

@@ -111,9 +111,9 @@ Approved execution order: **1A (Stage 1) → 1D → 1B → 1C → 1E**.
   - `--authorized` required flag (`action="store_true", required=True`).
   - Generic stderr error JSON with exit code `2`.
 
-### 5.2 Proposed Architecture
+### 5.2 Proposed Architecture (Stage 1 Approved; Stage 2 Deferred)
 
-Phase 1A uses a **two-stage, read-only, zero-authentication** SSH-2 transport probe built strictly on Python stdlib (`socket`, `struct`, `hashlib`, `base64`) and the existing `cryptography` dependency.
+Phase 1A **Stage 1** (implemented) uses a **read-only, zero-authentication** SSH-2 transport probe built strictly on the Python standard library (`socket`, `struct`). **Stage 2 (`--probe-host-keys` / custom KEX) is DEFERRED and NOT approved for Phase 1A implementation**; it requires a separate design review comparing maintained SSH implementations without hand-rolling cryptographic primitives.
 
 ```text
 CLI: crypto-guard ssh <host> [--port 22] [--timeout 5] [--probe-host-keys] --authorized
