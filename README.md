@@ -54,6 +54,15 @@ crypto-guard tls-extended example.com --port 443 --probe-versions --probe-cipher
 
 The existing `crypto-guard tls` command remains unchanged. Extended TLS resolves the target once, pins all probes to the baseline socket address while preserving SNI/hostname verification, enforces `MAX_BASELINE_CONNECT_ATTEMPTS=4`, `MAX_TOTAL_CONNECT_ATTEMPTS=12`, and `MAX_TOTAL_PROBES=12` under a shared monotonic deadline, and stops immediately if baseline verification fails.
 
+Discover public X.509 certificate metadata in an explicitly selected local directory on Linux or macOS (Phase 1C-A1, `0.2-local-certificates`):
+
+```bash
+crypto-guard certificates-local /path/to/public-certs --authorized --confirm-local
+crypto-guard certificates-local /path/to/public-certs --authorized --confirm-local --recursive --include-paths
+```
+
+Phase 1C-A1 supports Linux and macOS only using descriptor-relative no-follow traversal (`dir_fd`, `O_NOFOLLOW`, `O_DIRECTORY`, `O_NONBLOCK`); Windows and unsupported runtimes fail safely before traversal. Resource limits: 1,000 entries, 500 open attempts, depth 4 (recursive), 1 MiB/file, 32 MiB aggregate read, 100 certs/bundle, 500 parse attempts/occurrences, 30s cooperative work budget, and 1,792 KiB serialized output. `--include-paths` emits validated relative paths in raw output only and is always stripped during inventory ingestion and `shareable` export.
+
 Merge operator-selected collector JSON snapshots offline into a unified `0.2-inventory` view:
 
 ```bash

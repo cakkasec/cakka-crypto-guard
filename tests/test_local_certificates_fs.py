@@ -1,0 +1,131 @@
+"""POSIX descriptor-based filesystem tests for Phase 1C-A1.
+
+Skipped on Windows because Phase 1C-A1 supports Linux and macOS only.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from cryptography.hazmat.primitives import serialization
+
+from crypto_guard.core import DiscoveryError
+from crypto_guard.inventory import InventoryBuilder, verify_referential_integrity
+from crypto_guard.local_certificates import discover_local_certificates
+from test_local_certificates import synthetic_cert_and_key
+
+
+@unittest.skipIf(sys.platform == "win32", "Phase 1C-A1 directory traversal is POSIX-only (Linux/macOS).")
+class LocalCertificatesFSTest(unittest.TestCase):
+    def setUp(self):
+        self.cert, self.key = synthetic_cert_and_key()
+        self.pem = self.cert.public_bytes(serialization.Encoding.PEM)
+        self.der = self.cert.public_bytes(serialization.Encoding.DER)
+        self.priv = self.key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+
+    def test_nonrecursive_discovery_exclusions_and_privacy(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            (root / "valid.pem").write_bytes(self.pem)
+            (root / "valid.der").write_bytes(self.der)
+            (root / "bundle.crt").write_bytes(self.pem + b"\n" + self.pem)
+            (root / "mixed.pem").write_bytes(self.pem + self.priv)
+            (root / "note.txt").write_bytes(b"hello")
+            (root / ".hidden.pem").write_bytes(self.pem)
+            sub = root / "sub"
+            sub.mkdir()
+            (sub / "nested.pem").write_bytes(self.pem)
+            os.symlink(root / "valid.pem", root / "link.pem")
+            os.link(root / "valid.pem", root / "hard.pem")
+            os.mkfifo(root / "pipe.pem")
+
+            snap = discover_local_certificates(root, recursive=False, include_paths=False)
+            self.assertEqual(snap["status"], "partial")  # mixed.pem is invalid_format
+            self.assertEqual(snap["observation_completeness"], "incomplete")
+            oc = snap["coverage"]["outcome_counts"]
+            # valid.pem had a hardlink created against it, so both are excluded_hardlink.
+            self.assertEqual(oc["excluded_hardlink"], 2)
+            self.assertEqual(oc["observed"], 2)  # valid.der + bundle.crt
+            self.assertEqual(oc["invalid_format"], 1)  # mixed.pem
+            self.assertEqual(oc["excluded_extension"], 1)  # note.txt
+            self.assertEqual(oc["excluded_hidden"], 1)  # .hidden.pem
+            self.assertEqual(oc["excluded_nonrecursive"], 1)  # sub
+            self.assertEqual(oc["excluded_symlink_or_reparse"], 1)  # link.pem
+            self.assertEqual(oc["excluded_special_file"], 1)  # pipe.pem
+
+            # Root path and private key material must never appear in output.
+            dumped = json.dumps(snap)
+            self.assertNotIn(str(root), dumped)
+            self.assertNotIn("PRIVATE KEY", dumped)
+            self.assertNotIn("synthetic.invalid", dumped)
+
+            # Snapshot must be directly importable into 0.2-inventory.
+            b = InventoryBuilder()
+            b.add_record(snap)
+            inv = b.build()
+            verify_referential_integrity(inv)
+            # Duplicate cert occurrences (der + 2-cert bundle = 3) deduplicate to 1 asset.
+            cert_assets = [a for a in inv["assets"] if a["asset_type"] == "certificate"]
+            self.assertEqual(len(cert_assets), 1)
+            self.assertEqual(snap["coverage"]["certificate_occurrences"], 3)
+
+    def test_recursive_depth_limit_and_symlink_root_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            cur = root
+            for i in range(5):
+                cur = cur / f"d{i}"
+                cur.mkdir()
+            (cur / "deep.pem").write_bytes(self.pem)
+            (root / "d0" / "ok.pem").write_bytes(self.pem)
+
+            snap = discover_local_certificates(root, recursive=True, include_paths=True)
+            oc = snap["coverage"]["outcome_counts"]
+            self.assertEqual(oc["observed"], 1)
+            self.assertGreaterEqual(oc["excluded_depth"], 1)
+            self.assertEqual(snap["status"], "observed")
+            self.assertEqual(snap["observation_completeness"], "selected_scope_enumerated")
+
+            # Root symlink must be refused safely.
+            sym_root = root / "symroot"
+            os.symlink(root / "d0", sym_root)
+            with self.assertRaises(DiscoveryError):
+                discover_local_certificates(sym_root)
+
+    def test_entry_limit_stops_with_partial_coverage(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            for i in range(5):
+                (root / f"f{i}.txt").write_bytes(b"x")
+            with patch("crypto_guard.local_certificates.MAX_ENTRIES_EXAMINED", 3):
+                snap = discover_local_certificates(root)
+            self.assertEqual(snap["coverage"]["stop_reason"], "entry_limit")
+            self.assertEqual(snap["coverage"]["entries_examined"], 3)
+            self.assertEqual(snap["status"], "partial")
+            self.assertEqual(snap["observation_completeness"], "incomplete")
+
+    def test_empty_directory_is_selected_scope_enumerated(self):
+        with tempfile.TemporaryDirectory() as d:
+            snap = discover_local_certificates(Path(d).resolve())
+            self.assertEqual(snap["status"], "observed")
+            self.assertEqual(snap["observation_completeness"], "selected_scope_enumerated")
+            self.assertEqual(snap["coverage"]["entries_examined"], 0)
+            self.assertEqual(snap["coverage"]["stop_reason"], "finished")
+            b = InventoryBuilder()
+            b.add_record(snap)
+            inv = b.build()
+            verify_referential_integrity(inv)
+            self.assertFalse(inv["coverage_summary"]["organisation_inventory_complete"])
+
+
+if __name__ == "__main__":
+    unittest.main()
