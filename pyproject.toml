@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cakka-crypto-guard"
+version = "0.1.0.dev0"
+description = "Local-first cryptographic asset discovery and assessment"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+dependencies = ["cryptography>=45,<51"]
+
+[project.scripts]
+crypto-guard = "crypto_guard.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,2 +1,64 @@
-# cakka-crypto-guard
-Open-source, local-first cryptographic asset discovery and post-quantum readiness toolkit from Cakka Security. Early development.
+# Cakka Crypto Guard
+
+An open-source, local-first cryptographic asset discovery toolkit from Cakka Security.
+
+**Status: early development prototype.** The current version inventories an explicitly supplied public X.509 certificate or observes one authorised TLS endpoint. It produces a small JSON inventory and preliminary findings. It is not a comprehensive cryptographic audit, a compliance attestation, a CBOM generator or an assessment of an organisation's overall quantum readiness.
+
+## Who it is for
+
+IT and security teams, particularly resource-constrained organisations in Myanmar and Southeast Asia, can use the software free of charge under Apache-2.0. Community use does not require an account or paid service. Organisations can optionally engage Cakka Security for scoped professional assessments, interpretation, remediation planning and training.
+
+## Getting started
+
+Requires Python 3.11 or later. Installation may require network access to obtain the Python dependency. Scans are local except for an explicit TLS connection; no vendor account is needed.
+
+```bash
+git clone https://github.com/cakkasec/cakka-crypto-guard.git
+cd cakka-crypto-guard
+python -m venv .venv
+# macOS/Linux:
+source .venv/bin/activate
+# Windows PowerShell, instead:
+# .venv\Scripts\Activate.ps1
+python -m pip install .
+crypto-guard --help
+```
+
+Inspect a public certificate file (one PEM or DER X.509 certificate, maximum 1 MiB):
+
+```bash
+crypto-guard certificate /path/to/public-certificate.crt
+```
+
+Observe one TLS service that you are authorised to assess:
+
+```bash
+crypto-guard tls example.com --port 443 --authorized
+```
+
+The example host is a placeholder for your own permitted target. Do not use the tool against systems without permission. The TLS connection uses the operating system/Python trust configuration, hostname verification, a bounded socket timeout, and the runtime's secure TLS defaults. Failed connections are reported as unsuccessful observations, not proof of insecurity. It does not enumerate every protocol, cipher, certificate chain or key establishment algorithm.
+
+The tool writes JSON to standard output. Redirect it only to an approved, access-controlled location:
+
+```bash
+crypto-guard certificate public-certificate.crt > reports/my-inventory.json
+```
+
+Create the reports directory yourself first. Inventory data is sensitive. Do not commit real reports, certificates or keys to GitHub.
+
+## Project documents
+
+- [Project charter](docs/CHARTER.md)
+- [Technical architecture and threat model](docs/ARCHITECTURE.md)
+- [Development roadmap](docs/ROADMAP.md)
+- [Privacy](PRIVACY.md)
+- [Vulnerability reporting](SECURITY.md)
+- [Contributing](CONTRIBUTING.md)
+
+## Optional professional services
+
+For organisations that want assistance with authorised discovery, validation, risk prioritisation, management reporting, remediation and future post-quantum migration planning, contact **hello@cakkasecurity.org**. Services are scoped and priced separately. There is no requirement to buy support.
+
+## Licence
+
+Apache License 2.0. See [LICENSE](LICENSE). Third-party dependencies retain their respective licences.
