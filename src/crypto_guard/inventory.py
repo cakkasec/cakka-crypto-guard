@@ -36,6 +36,8 @@ from .ssh import (
 
 from .tls_extended import (
     MAX_CHAIN_CERTS,
+    MAX_CIPHER_SECRET_BITS,
+    MAX_TOTAL_CONNECT_ATTEMPTS,
     MAX_TOTAL_PROBES,
     PROBE_OUTCOMES,
     TLS_EXTENDED_SCHEMA_VERSION,
@@ -550,6 +552,23 @@ def _validate_certificate_dict(cert: Any, label: str = "certificate") -> None:
     _require_str(cert.get("pqc_public_key_signal"), f"{label}.pqc_public_key_signal", allow_none=True)
 
 
+def _validate_finding_dict(item: Any) -> None:
+    if not isinstance(item, dict):
+        raise DiscoveryError("finding entry must be a JSON object.")
+    _require_keys(item, _FINDING_KEYS, "finding")
+    _require_str(item.get("rule_id"), "finding.rule_id")
+    _require_str(item.get("rules_version"), "finding.rules_version", allow_none=True)
+    _require_str(item.get("category"), "finding.category", allow_none=True)
+    _require_str(item.get("reference_basis"), "finding.reference_basis", allow_none=True)
+    _require_str(item.get("severity"), "finding.severity")
+    _require_str(item.get("confidence"), "finding.confidence", allow_none=True)
+    _require_str(item.get("detail"), "finding.detail")
+    ev = item.get("evidence")
+    if ev is not None and not isinstance(ev, str):
+        _require_str_list(ev, "finding.evidence")
+    _require_str(item.get("reference"), "finding.reference", allow_none=True)
+
+
 def _validate_tls_extended_record(record: dict[str, Any]) -> dict[str, Any]:
     _require_keys(record, _TLS_EXT_TOP_KEYS, "tls_extended_snapshot")
     _require_str(record.get("tool_version"), "tool_version", allow_none=True)
@@ -577,16 +596,7 @@ def _validate_tls_extended_record(record: dict[str, Any]) -> dict[str, Any]:
     port = _require_int(source.get("port"), "source.port")
     if port is None or not 1 <= port <= 65535:
         raise DiscoveryError("Invalid source.port.")
-    _require_str(source.get("connected_address"), "source.connected_address", allow_none=True)
-
-    budget = record.get("probe_budget")
-    if budget is not None:
-        if not isinstance(budget, dict):
-            raise DiscoveryError("probe_budget must be an object.")
-        _require_keys(budget, _TLS_EXT_BUDGET_KEYS, "probe_budget")
-        used = _require_int(budget.get("tcp_attempts_used"), "probe_budget.tcp_attempts_used", allow_none=True)
-        if used is not None and not 0 <= used <= MAX_TOTAL_PROBES:
-            raise DiscoveryError("probe_budget.tcp_attempts_used exceeded safety bound.")
+    src_connected = _require_str(source.get("connected_address"), "source.connected_address", allow_none=True)
 
     policy = record.get("policy_notes")
     if policy is not None:
@@ -597,14 +607,46 @@ def _validate_tls_extended_record(record: dict[str, Any]) -> dict[str, Any]:
     probes = record.get("probes")
     if not isinstance(probes, list) or not 1 <= len(probes) <= MAX_TOTAL_PROBES:
         raise DiscoveryError("probes must contain between 1 and MAX_TOTAL_PROBES entries.")
-    for probe in probes:
+
+    budget = record.get("probe_budget")
+    if budget is not None:
+        if not isinstance(budget, dict):
+            raise DiscoveryError("probe_budget must be an object.")
+        _require_keys(budget, _TLS_EXT_BUDGET_KEYS, "probe_budget")
+        max_total = _require_int(budget.get("max_total_connect_attempts"), "probe_budget.max_total_connect_attempts", allow_none=True)
+        max_probes = _require_int(budget.get("max_total_probes"), "probe_budget.max_total_probes", allow_none=True)
+        used = _require_int(budget.get("tcp_attempts_used"), "probe_budget.tcp_attempts_used", allow_none=True)
+        recorded = _require_int(budget.get("probes_recorded"), "probe_budget.probes_recorded", allow_none=True)
+        if max_total is not None and not 1 <= max_total <= MAX_TOTAL_CONNECT_ATTEMPTS:
+            raise DiscoveryError("probe_budget.max_total_connect_attempts invalid.")
+        if max_probes is not None and not 1 <= max_probes <= MAX_TOTAL_PROBES:
+            raise DiscoveryError("probe_budget.max_total_probes invalid.")
+        if used is not None and not 0 <= used <= (max_total or MAX_TOTAL_CONNECT_ATTEMPTS):
+            raise DiscoveryError("probe_budget.tcp_attempts_used exceeded safety bound.")
+        if recorded is not None and recorded != len(probes):
+            raise DiscoveryError("probe_budget.probes_recorded does not match len(probes).")
+
+    seen_probe_ids: set[str] = set()
+    baseline_addr: str | None = None
+    baseline_ok = False
+
+    for idx, probe in enumerate(probes):
         if not isinstance(probe, dict):
             raise DiscoveryError("probe entry must be an object.")
         _require_keys(probe, _TLS_EXT_PROBE_KEYS, "probe")
-        _require_str(probe.get("probe_id"), "probe.probe_id")
+        pid = _require_str(probe.get("probe_id"), "probe.probe_id")
+        if not pid or pid in seen_probe_ids:
+            raise DiscoveryError("probe.probe_id must be non-empty and unique.")
+        seen_probe_ids.add(pid)
         pkind = _require_str(probe.get("probe_kind"), "probe.probe_kind")
         if pkind not in _VALID_PROBE_KINDS:
             raise DiscoveryError("Invalid probe.probe_kind.")
+        if idx == 0:
+            if pkind != "baseline":
+                raise DiscoveryError("First probe must be baseline.")
+        elif pkind == "baseline":
+            raise DiscoveryError("Only one baseline probe is permitted, and it must appear first.")
+
         outcome = _require_str(probe.get("outcome"), "probe.outcome")
         if outcome not in PROBE_OUTCOMES:
             raise DiscoveryError("Invalid probe.outcome.")
@@ -615,18 +657,40 @@ def _validate_tls_extended_record(record: dict[str, Any]) -> dict[str, Any]:
         if pstatus in {"partial", "error"} and pcomp in _COMPLETE_COMPLETENESS_VALUES:
             raise DiscoveryError("Partial or failed probe cannot claim complete observation status.")
         _require_iso_timestamp(probe.get("observed_at"), "probe.observed_at", allow_none=True)
-        _require_str(probe.get("connected_address"), "probe.connected_address", allow_none=True)
-        _require_str(probe.get("peer_validation"), "probe.peer_validation", allow_none=True)
-        _require_str(probe.get("chain_status"), "probe.chain_status", allow_none=True)
+        paddr = _require_str(probe.get("connected_address"), "probe.connected_address", allow_none=True)
+        peer_val = _require_str(probe.get("peer_validation"), "probe.peer_validation", allow_none=True)
+        chain_status = _require_str(probe.get("chain_status"), "probe.chain_status", allow_none=True)
         _require_str(probe.get("pqc_key_establishment_signal"), "probe.pqc_key_establishment_signal", allow_none=True)
         _require_str_list(probe.get("limitations"), "probe.limitations", allow_none=True)
+
+        if idx == 0:
+            baseline_addr = paddr
+            baseline_ok = outcome == "supported_verified"
+            if src_connected is not None and paddr is not None and src_connected != paddr:
+                raise DiscoveryError("source.connected_address does not match baseline connected_address.")
+        else:
+            if not baseline_ok and outcome == "supported_verified":
+                raise DiscoveryError("Subsequent probe cannot succeed after a failed baseline.")
+            if baseline_addr is not None and paddr is not None and paddr != baseline_addr:
+                raise DiscoveryError("Subsequent probe connected_address does not match pinned baseline address.")
 
         req = probe.get("requested")
         if not isinstance(req, dict):
             raise DiscoveryError("probe.requested must be an object.")
         _require_keys(req, _TLS_EXT_REQ_KEYS, "probe.requested")
-        _require_str(req.get("protocol_version"), "probe.requested.protocol_version", allow_none=True)
-        _require_str(req.get("cipher_suite"), "probe.requested.cipher_suite", allow_none=True)
+        req_ver = _require_str(req.get("protocol_version"), "probe.requested.protocol_version", allow_none=True)
+        req_cipher = _require_str(req.get("cipher_suite"), "probe.requested.cipher_suite", allow_none=True)
+
+        # Consistency between probe_kind and requested parameters.
+        if pkind == "baseline":
+            if req_ver is not None or req_cipher is not None:
+                raise DiscoveryError("Baseline probe must not specify requested version or cipher.")
+        elif pkind == "protocol_version":
+            if req_ver not in {"TLSv1.2", "TLSv1.3"} or req_cipher is not None:
+                raise DiscoveryError("protocol_version probe requires TLSv1.2/TLSv1.3 and null cipher_suite.")
+        elif pkind == "tls12_cipher":
+            if req_ver != "TLSv1.2" or not req_cipher:
+                raise DiscoveryError("tls12_cipher probe requires TLSv1.2 and a requested cipher_suite.")
 
         neg = probe.get("negotiated")
         if neg is not None:
@@ -635,47 +699,85 @@ def _validate_tls_extended_record(record: dict[str, Any]) -> dict[str, Any]:
             _require_keys(neg, _TLS_EXT_NEG_KEYS, "probe.negotiated")
             _require_str(neg.get("protocol_version"), "probe.negotiated.protocol_version", allow_none=True)
             _require_str(neg.get("cipher_suite"), "probe.negotiated.cipher_suite", allow_none=True)
-            _require_int(neg.get("reported_cipher_secret_bits"), "probe.negotiated.reported_cipher_secret_bits", allow_none=True)
+            sbits = _require_int(neg.get("reported_cipher_secret_bits"), "probe.negotiated.reported_cipher_secret_bits", allow_none=True)
+            if sbits is not None and not 1 <= sbits <= MAX_CIPHER_SECRET_BITS:
+                raise DiscoveryError("Impossible reported_cipher_secret_bits value.")
             _require_str(neg.get("key_exchange_group"), "probe.negotiated.key_exchange_group", allow_none=True)
 
+        # Outcome / status / completeness / verification consistency.
         if outcome == "supported_verified":
+            if pstatus != "observed" or pcomp != "leaf_and_negotiated_tls" or peer_val != "verified_by_runtime":
+                raise DiscoveryError("supported_verified probe has contradictory status, completeness, or peer_validation.")
             if probe.get("certificate") is None or neg is None or not neg.get("protocol_version") or not neg.get("cipher_suite"):
                 raise DiscoveryError("supported_verified probe must include certificate and negotiated evidence.")
+            if pkind == "protocol_version" and neg.get("protocol_version") != req_ver:
+                raise DiscoveryError("supported_verified protocol_version probe does not match requested version.")
             if pkind == "tls12_cipher":
-                if neg.get("protocol_version") != "TLSv1.2" or neg.get("cipher_suite") != req.get("cipher_suite"):
+                if neg.get("protocol_version") != "TLSv1.2" or neg.get("cipher_suite") != req_cipher:
                     raise DiscoveryError("supported_verified TLS 1.2 cipher probe does not match requested cipher.")
+        elif outcome == "verification_failed":
+            if pstatus != "error" or pcomp != "failed" or peer_val != "failed":
+                raise DiscoveryError("verification_failed probe has contradictory status or peer_validation.")
+        elif outcome in {"not_probed_policy", "not_attempted_budget", "unavailable_in_local_runtime"}:
+            if pstatus != "partial" or pcomp != "incomplete":
+                raise DiscoveryError("Skipped probe must be partial/incomplete.")
+            if neg is not None or probe.get("certificate") is not None:
+                raise DiscoveryError("Skipped probe must not carry negotiated or certificate evidence.")
 
+        leaf_fp: str | None = None
         if probe.get("certificate") is not None:
             _validate_certificate_dict(probe["certificate"], "probe.certificate")
+            leaf_fp = probe["certificate"]["fingerprint_sha256"]
 
         chain = probe.get("chain_certificates")
         if chain is not None:
             if not isinstance(chain, list) or len(chain) > MAX_CHAIN_CERTS:
                 raise DiscoveryError("chain_certificates exceeded safety bound.")
+            seen_positions: set[int] = set()
             for member in chain:
                 if not isinstance(member, dict):
                     raise DiscoveryError("chain member must be an object.")
                 _require_keys(member, _TLS_EXT_CHAIN_MEMBER_KEYS, "chain_certificates[]")
                 pos = _require_int(member.get("chain_position"), "chain_member.chain_position")
-                if pos is None or pos < 0:
-                    raise DiscoveryError("Invalid chain_member.chain_position.")
+                if pos is None or not 0 <= pos < MAX_CHAIN_CERTS or pos in seen_positions:
+                    raise DiscoveryError("Invalid or duplicate chain_member.chain_position.")
+                seen_positions.add(pos)
                 prov = _require_str(member.get("provenance"), "chain_member.provenance")
-                if prov not in _VALID_CHAIN_PROVENANCES:
-                    raise DiscoveryError("Invalid chain_member.provenance.")
-                _require_str(member.get("usage_role"), "chain_member.usage_role")
+                role = _require_str(member.get("usage_role"), "chain_member.usage_role")
                 _validate_certificate_dict(member.get("certificate"), "chain_member.certificate")
+                if pos == 0:
+                    if prov != "peer_leaf_presented" or role != "tls_server_leaf_certificate":
+                        raise DiscoveryError("Chain position 0 must have peer_leaf_presented provenance and leaf role.")
+                    if leaf_fp is not None and member["certificate"]["fingerprint_sha256"] != leaf_fp:
+                        raise DiscoveryError("Chain position 0 does not match probe leaf certificate.")
+                else:
+                    if prov != "runtime_validated_chain_member" or role != "runtime_validated_chain_certificate":
+                        raise DiscoveryError("Non-leaf chain member must have runtime_validated_chain_member provenance.")
+
+            if chain_status in {"empty", "chain_unavailable_on_runtime", "unavailable"} and chain:
+                raise DiscoveryError("Contradictory non-empty chain_certificates for empty/unavailable chain_status.")
+            if chain_status in {"complete_runtime_chain", "truncated"} and not chain:
+                raise DiscoveryError("Contradictory empty chain_certificates for complete/truncated chain_status.")
 
         pfindings = probe.get("findings")
         if pfindings is not None:
             if not isinstance(pfindings, list) or len(pfindings) > MAX_COLLECTION_ITEMS:
                 raise DiscoveryError("probe.findings must be a bounded list.")
             for item in pfindings:
-                if not isinstance(item, dict):
-                    raise DiscoveryError("finding entry must be a JSON object.")
-                _require_keys(item, _FINDING_KEYS, "finding")
-                _require_str(item.get("rule_id"), "finding.rule_id")
-                _require_str(item.get("severity"), "finding.severity")
-                _require_str(item.get("detail"), "finding.detail")
+                _validate_finding_dict(item)
+
+    # Top-level status consistency with probes.
+    any_incomplete = any(p["status"] != "observed" for p in probes)
+    expected_status = "error" if not baseline_ok else ("partial" if any_incomplete else "observed")
+    if status != expected_status:
+        raise DiscoveryError("Top-level status contradicts probe outcomes.")
+
+    top_findings = record.get("findings")
+    if top_findings is not None:
+        if not isinstance(top_findings, list) or len(top_findings) > MAX_COLLECTION_ITEMS:
+            raise DiscoveryError("findings must be a bounded list.")
+        for item in top_findings:
+            _validate_finding_dict(item)
 
     return record
 
@@ -1492,6 +1594,20 @@ class InventoryBuilder:
                     "probe_outcome": outcome,
                     "requested": req,
                     "negotiated": neg,
+                    "leaf_certificate_fingerprint_sha256": (
+                        cert_raw["fingerprint_sha256"] if cert_raw else None
+                    ),
+                    "chain_evidence": [
+                        {
+                            "pos": m["chain_position"],
+                            "fp": m["certificate"]["fingerprint_sha256"],
+                            "prov": m["provenance"],
+                        }
+                        for m in sorted(
+                            probe.get("chain_certificates") or [],
+                            key=lambda x: x["chain_position"],
+                        )
+                    ],
                     "chain_status": probe.get("chain_status"),
                     "pqc_key_establishment_signal": probe.get("pqc_key_establishment_signal", "unknown"),
                 },
@@ -1574,8 +1690,10 @@ class InventoryBuilder:
                 )
 
             if neg and neg.get("cipher_suite") and outcome == "supported_verified":
-                cap_state = "negotiated" if pkind == "baseline" else "probed_supported"
-                rel_name = "negotiates_capability" if pkind == "baseline" else "supports_probed_capability"
+                # Only exact individual TLS 1.2 cipher probes establish probed_supported;
+                # baseline AND protocol_version probes record negotiated ciphers.
+                cap_state = "probed_supported" if pkind == "tls12_cipher" else "negotiated"
+                rel_name = "supports_probed_capability" if pkind == "tls12_cipher" else "negotiates_capability"
                 cap_ver = "verified_negotiated" if (trusted_runtime and reported_server_verified) else "imported_claim_unverified"
                 cap_core = {
                     "kind": "algorithm",

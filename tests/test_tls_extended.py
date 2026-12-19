@@ -384,6 +384,247 @@ class TLSExtendedTest(unittest.TestCase):
                 main(["tls-extended", "example.com"])
             collector.assert_not_called()
 
+    def test_tls13_only_policy_skips_all_tls12_probes(self):
+        fake_addrs = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.51.100.1", 443))]
+
+        def tls13_only_ctx():
+            ctx = ssl.create_default_context()
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+            return ctx
+
+        def fake_handshake(**kwargs):
+            return {
+                "probe_id": kwargs["probe_id"],
+                "probe_kind": kwargs["probe_kind"],
+                "requested": {"protocol_version": kwargs["requested_version"], "cipher_suite": kwargs["requested_cipher"]},
+                "negotiated": {"protocol_version": "TLSv1.3", "cipher_suite": "TLS_AES_256_GCM_SHA384", "reported_cipher_secret_bits": 256, "key_exchange_group": "unknown_not_exposed_by_runtime"},
+                "outcome": "supported_verified",
+                "status": "observed",
+                "observation_completeness": "leaf_and_negotiated_tls",
+                "observed_at": "2026-12-19T12:00:00+00:00",
+                "connected_address": "198.51.100.1",
+                "peer_validation": "verified_by_runtime",
+                "certificate": None,
+                "chain_status": "chain_unavailable_on_runtime",
+                "chain_certificates": [],
+                "pqc_key_establishment_signal": "unknown",
+                "limitations": [],
+                "findings": [],
+            }
+
+        with (
+            patch("crypto_guard.tls_extended.socket.getaddrinfo", return_value=fake_addrs),
+            patch("crypto_guard.tls_extended._single_tls_handshake", side_effect=fake_handshake) as mock_hs,
+        ):
+            res = inspect_tls_extended(
+                "app.example.invalid",
+                443,
+                probe_versions=True,
+                probe_ciphers=True,
+                _context_factory=tls13_only_ctx,
+            )
+
+        by_id = {p["probe_id"]: p for p in res["probes"]}
+        # Only baseline + TLSv1.3 attempted; TLSv1.2 version and ALL TLSv1.2 ciphers skipped.
+        self.assertEqual(mock_hs.call_count, 2)
+        self.assertEqual(by_id["version:TLSv1.2"]["outcome"], "not_probed_policy")
+        for p in res["probes"]:
+            if p["probe_kind"] == "tls12_cipher":
+                self.assertEqual(p["outcome"], "not_probed_policy")
+
+    def test_sslkeylogfile_and_ctx_keylog_fail_closed_without_leaking_path(self):
+        secret_path = "/tmp/synthetic-secret-keylog-9876.log"
+        with patch.dict("os.environ", {"SSLKEYLOGFILE": secret_path}, clear=False):
+            with self.assertRaises(DiscoveryError) as exc_info:
+                inspect_tls_extended("127.0.0.1", 443)
+            self.assertNotIn(secret_path, str(exc_info.exception))
+
+        class KeylogCtx:
+            keylog_filename = secret_path
+            verify_mode = ssl.CERT_REQUIRED
+            check_hostname = True
+            minimum_version = ssl.TLSVersion.TLSv1_2
+            maximum_version = ssl.TLSVersion.TLSv1_3
+            options = 0
+
+        fake_addrs = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
+        with (
+            patch("crypto_guard.tls_extended.socket.getaddrinfo", return_value=fake_addrs),
+            patch.dict("os.environ", {"SSLKEYLOGFILE": ""}, clear=False),
+        ):
+            with self.assertRaises(DiscoveryError) as exc_info2:
+                inspect_tls_extended("127.0.0.1", 443, _context_factory=KeylogCtx)
+            self.assertNotIn(secret_path, str(exc_info2.exception))
+
+    def test_version_probe_cipher_is_negotiated_and_distinct_chains_get_distinct_obs_ids(self):
+        cert_a, _ = _synthetic_cert_and_key()
+        cert_b, _ = _synthetic_cert_and_key()
+        from crypto_guard.core import certificate_inventory
+        now = datetime.now(timezone.utc).isoformat()
+        ca = certificate_inventory(cert_a)["certificate"]
+        cb = certificate_inventory(cert_b)["certificate"]
+
+        def make_rec(chain_certs, chain_status):
+            return {
+                "schema_version": TLS_EXTENDED_SCHEMA_VERSION,
+                "tool_version": "0.1.0.dev0",
+                "rules_version": "2026.12.1",
+                "observed_at": now,
+                "source": {"type": "tls_endpoint", "host": "a.invalid", "port": 443, "connected_address": "198.51.100.1"},
+                "status": "observed",
+                "observation_completeness": "leaf_and_negotiated_tls",
+                "authenticated": False,
+                "probes": [
+                    {
+                        "probe_id": "baseline",
+                        "probe_kind": "baseline",
+                        "requested": {"protocol_version": None, "cipher_suite": None},
+                        "negotiated": {"protocol_version": "TLSv1.2", "cipher_suite": "ECDHE-RSA-AES128-GCM-SHA256", "reported_cipher_secret_bits": 128, "key_exchange_group": "unknown_not_exposed_by_runtime"},
+                        "outcome": "supported_verified",
+                        "status": "observed",
+                        "observation_completeness": "leaf_and_negotiated_tls",
+                        "observed_at": now,
+                        "connected_address": "198.51.100.1",
+                        "peer_validation": "verified_by_runtime",
+                        "certificate": ca,
+                        "chain_status": chain_status,
+                        "chain_certificates": chain_certs,
+                        "pqc_key_establishment_signal": "unknown",
+                        "limitations": [],
+                        "findings": [],
+                    },
+                    {
+                        "probe_id": "version:TLSv1.2",
+                        "probe_kind": "protocol_version",
+                        "requested": {"protocol_version": "TLSv1.2", "cipher_suite": None},
+                        "negotiated": {"protocol_version": "TLSv1.2", "cipher_suite": "ECDHE-RSA-AES256-GCM-SHA384", "reported_cipher_secret_bits": 256, "key_exchange_group": "unknown_not_exposed_by_runtime"},
+                        "outcome": "supported_verified",
+                        "status": "observed",
+                        "observation_completeness": "leaf_and_negotiated_tls",
+                        "observed_at": now,
+                        "connected_address": "198.51.100.1",
+                        "peer_validation": "verified_by_runtime",
+                        "certificate": ca,
+                        "chain_status": "chain_unavailable_on_runtime",
+                        "chain_certificates": [],
+                        "pqc_key_establishment_signal": "unknown",
+                        "limitations": [],
+                        "findings": [],
+                    },
+                ],
+                "findings": [],
+            }
+
+        chain_1 = [{"chain_position": 0, "provenance": "peer_leaf_presented", "usage_role": "tls_server_leaf_certificate", "certificate": ca}]
+        chain_2 = [
+            {"chain_position": 0, "provenance": "peer_leaf_presented", "usage_role": "tls_server_leaf_certificate", "certificate": ca},
+            {"chain_position": 1, "provenance": "runtime_validated_chain_member", "usage_role": "runtime_validated_chain_certificate", "certificate": cb},
+        ]
+        b = InventoryBuilder()
+        id1 = b.add_record(make_rec(chain_1, "complete_runtime_chain"))
+        id2 = b.add_record(make_rec(chain_2, "complete_runtime_chain"))
+        self.assertNotEqual(id1, id2)
+        inv = b.build()
+        # Version-only probe cipher MUST be 'negotiated', NOT 'probed_supported'.
+        self.assertTrue(all(c["capability_state"] == "negotiated" for c in inv["capabilities"]))
+        self.assertFalse(any(r["relation"] == "supports_probed_capability" for r in inv["relationships"]))
+
+    def test_strict_extended_semantic_validation_rejections(self):
+        cert_a, _ = _synthetic_cert_and_key()
+        cert_b, _ = _synthetic_cert_and_key()
+        from crypto_guard.core import certificate_inventory
+        now = datetime.now(timezone.utc).isoformat()
+        ca = certificate_inventory(cert_a)["certificate"]
+        cb = certificate_inventory(cert_b)["certificate"]
+
+        def base_rec():
+            return {
+                "schema_version": TLS_EXTENDED_SCHEMA_VERSION,
+                "tool_version": "0.1.0.dev0",
+                "rules_version": "2026.12.1",
+                "observed_at": now,
+                "source": {"type": "tls_endpoint", "host": "a.invalid", "port": 443, "connected_address": "198.51.100.1"},
+                "status": "observed",
+                "observation_completeness": "leaf_and_negotiated_tls",
+                "authenticated": False,
+                "probe_budget": {
+                    "max_baseline_connect_attempts": 4,
+                    "max_total_connect_attempts": 12,
+                    "max_total_probes": 12,
+                    "tcp_attempts_used": 2,
+                    "probes_recorded": 2,
+                },
+                "probes": [
+                    {
+                        "probe_id": "baseline",
+                        "probe_kind": "baseline",
+                        "requested": {"protocol_version": None, "cipher_suite": None},
+                        "negotiated": {"protocol_version": "TLSv1.2", "cipher_suite": "ECDHE-RSA-AES128-GCM-SHA256", "reported_cipher_secret_bits": 128, "key_exchange_group": "unknown_not_exposed_by_runtime"},
+                        "outcome": "supported_verified",
+                        "status": "observed",
+                        "observation_completeness": "leaf_and_negotiated_tls",
+                        "observed_at": now,
+                        "connected_address": "198.51.100.1",
+                        "peer_validation": "verified_by_runtime",
+                        "certificate": ca,
+                        "chain_status": "complete_runtime_chain",
+                        "chain_certificates": [
+                            {"chain_position": 0, "provenance": "peer_leaf_presented", "usage_role": "tls_server_leaf_certificate", "certificate": ca},
+                        ],
+                        "pqc_key_establishment_signal": "unknown",
+                        "limitations": [],
+                        "findings": [],
+                    },
+                    {
+                        "probe_id": "version:TLSv1.2",
+                        "probe_kind": "protocol_version",
+                        "requested": {"protocol_version": "TLSv1.2", "cipher_suite": None},
+                        "negotiated": {"protocol_version": "TLSv1.2", "cipher_suite": "ECDHE-RSA-AES128-GCM-SHA256", "reported_cipher_secret_bits": 128, "key_exchange_group": "unknown_not_exposed_by_runtime"},
+                        "outcome": "supported_verified",
+                        "status": "observed",
+                        "observation_completeness": "leaf_and_negotiated_tls",
+                        "observed_at": now,
+                        "connected_address": "198.51.100.1",
+                        "peer_validation": "verified_by_runtime",
+                        "certificate": ca,
+                        "chain_status": "chain_unavailable_on_runtime",
+                        "chain_certificates": [],
+                        "pqc_key_establishment_signal": "unknown",
+                        "limitations": [],
+                        "findings": [],
+                    },
+                ],
+                "findings": [],
+            }
+
+        cases = []
+        # Missing baseline first
+        r = base_rec(); r["probes"].reverse(); cases.append(r)
+        # Duplicate probe_id
+        r = base_rec(); r["probes"][1]["probe_id"] = "baseline"; cases.append(r)
+        # Successful probe after failed baseline
+        r = base_rec(); r["probes"][0]["outcome"] = "verification_failed"; r["probes"][0]["status"] = "error"; r["probes"][0]["observation_completeness"] = "failed"; r["probes"][0]["peer_validation"] = "failed"; r["status"] = "error"; cases.append(r)
+        # Mismatched connected_address on second probe
+        r = base_rec(); r["probes"][1]["connected_address"] = "203.0.113.9"; cases.append(r)
+        # Contradictory top-level status
+        r = base_rec(); r["status"] = "partial"; cases.append(r)
+        # Wrong probes_recorded count
+        r = base_rec(); r["probe_budget"]["probes_recorded"] = 5; cases.append(r)
+        # Impossible cipher secret bits
+        r = base_rec(); r["probes"][0]["negotiated"]["reported_cipher_secret_bits"] = 0; cases.append(r)
+        r = base_rec(); r["probes"][0]["negotiated"]["reported_cipher_secret_bits"] = 99999; cases.append(r)
+        # Chain position 0 mismatch with leaf certificate
+        r = base_rec(); r["probes"][0]["chain_certificates"][0]["certificate"] = cb; cases.append(r)
+        # Contradictory chain_status empty with non-empty list
+        r = base_rec(); r["probes"][0]["chain_status"] = "empty"; cases.append(r)
+        # Invalid optional finding field
+        r = base_rec(); r["findings"] = [{"rule_id": "R1", "severity": "info", "detail": "d", "reference": 123}]; cases.append(r)
+
+        for bad in cases:
+            with self.assertRaises(DiscoveryError):
+                InventoryBuilder().add_record(bad)
+
 
 if __name__ == "__main__":
     unittest.main()

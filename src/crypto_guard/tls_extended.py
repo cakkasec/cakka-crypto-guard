@@ -1,12 +1,18 @@
 """Extended verified TLS cryptographic discovery (Phase 1B, schema 0.2-tls-extended).
 
 Strictly preserves certificate and hostname verification on every handshake.
-Never weakens OpenSSL security levels, never falls back to CERT_NONE, never
-probes deprecated TLS 1.0/1.1, never sends application data, and never
-disables certificate validation to obtain a result.
+Refuses to run when TLS key logging (SSLKEYLOGFILE or ctx.keylog_filename) is
+enabled. Never weakens OpenSSL security levels or stronger local TLS version
+policies, never falls back to CERT_NONE, never probes deprecated TLS 1.0/1.1,
+and never sends application data.
+
+Fresh SSLContext instances prevent deliberate client-side session reuse; note
+that OP_NO_TICKET does not guarantee a remote TLS 1.3 server never transmits
+session ticket messages.
 """
 from __future__ import annotations
 
+import os
 import socket
 import ssl
 import time
@@ -35,6 +41,7 @@ MAX_TOTAL_PROBES = 12
 MAX_CHAIN_CERTS = 10
 MAX_CHAIN_CERT_BYTES = 1024 * 1024
 MAX_CHAIN_TOTAL_BYTES = 4 * 1024 * 1024
+MAX_CIPHER_SECRET_BITS = 4096
 
 PROBED_TLS_VERSIONS = ("TLSv1.3", "TLSv1.2")
 
@@ -74,22 +81,62 @@ def _remaining_timeout(deadline: float) -> float:
     return remaining
 
 
+def _assert_no_env_keylog() -> None:
+    if os.environ.get("SSLKEYLOGFILE"):
+        raise DiscoveryError(
+            "TLS key logging is enabled in the environment; refusing extended TLS observation."
+        )
+
+
 def _new_verified_context(
     context_factory: Callable[[], ssl.SSLContext] | None,
-) -> ssl.SSLContext:
+) -> tuple[ssl.SSLContext, ssl.TLSVersion, ssl.TLSVersion]:
+    """Create a strictly verified SSLContext without weakening local policy.
+
+    Returns (context, effective_min_version, effective_max_version).
+    """
+    _assert_no_env_keylog()
     ctx = context_factory() if context_factory is not None else ssl.create_default_context()
-    # Enforce strict verification even when an internal test factory is supplied.
+    if getattr(ctx, "keylog_filename", None):
+        raise DiscoveryError(
+            "TLS context has key logging enabled; refusing extended TLS observation."
+        )
     if ctx.verify_mode != ssl.CERT_REQUIRED or not ctx.check_hostname:
         raise DiscoveryError("TLS context must enforce certificate and hostname verification.")
-    # Suppress TLS 1.3 session tickets / resumption where supported.
+
+    # Capture existing policy bounds before applying our TLS 1.2 floor.
+    orig_min = ctx.minimum_version
+    orig_max = ctx.maximum_version
+    if orig_min == ssl.TLSVersion.MINIMUM_SUPPORTED or orig_min < ssl.TLSVersion.TLSv1_2:
+        eff_min = ssl.TLSVersion.TLSv1_2
+    else:
+        eff_min = orig_min
+    if orig_max == ssl.TLSVersion.MAXIMUM_SUPPORTED:
+        eff_max = ssl.TLSVersion.TLSv1_3
+    else:
+        eff_max = orig_max
+    if eff_min > eff_max:
+        raise DiscoveryError("Local TLS policy does not permit TLS 1.2 or TLS 1.3.")
+
+    # Prevent baseline from negotiating TLS 1.0 or TLS 1.1 without lowering stronger minimums.
+    ctx.minimum_version = eff_min
+    # Fresh contexts prevent deliberate client-side session reuse.
+    # Note: OP_NO_TICKET does not guarantee a remote TLS 1.3 server never sends tickets.
     no_ticket = getattr(ssl, "OP_NO_TICKET", 0)
     if no_ticket:
         ctx.options |= no_ticket
-    return ctx
+    return ctx, eff_min, eff_max
+
+
+def _permitted_tls12_ciphers(ctx: ssl.SSLContext) -> set[str]:
+    try:
+        return {c["name"] for c in ctx.get_ciphers() if isinstance(c, dict) and isinstance(c.get("name"), str)}
+    except (ssl.SSLError, OSError, AttributeError):
+        return set()
 
 
 def _extract_chain_metadata(
-    tls: ssl.SSLSocket, now: datetime
+    tls: ssl.SSLSocket, now: datetime, leaf_fingerprint: str | None = None
 ) -> tuple[str, list[dict[str, Any]], list[str]]:
     """Extract public verified chain metadata with strict bounds and provenance."""
     limitations: list[str] = []
@@ -135,6 +182,12 @@ def _extract_chain_metadata(
             limitations.append("Chain member could not be parsed safely and was omitted.")
             break
         if idx == 0:
+            if leaf_fingerprint is not None and inv["fingerprint_sha256"] != leaf_fingerprint:
+                return (
+                    "incomplete",
+                    [],
+                    ["Runtime chain position 0 did not match peer leaf certificate; chain omitted."],
+                )
             provenance = "peer_leaf_presented"
             usage_role = "tls_server_leaf_certificate"
         else:
@@ -183,11 +236,16 @@ def _single_tls_handshake(
             pass
         sock.settimeout(_remaining_timeout(deadline))
         with context.wrap_socket(sock, server_hostname=server_hostname) as tls:
-            sock = None  # closed by context manager
+            sock = None
             negotiated_version = tls.version()
             cipher_info = tls.cipher()
             negotiated_cipher = cipher_info[0] if cipher_info else None
-            secret_bits = cipher_info[2] if (cipher_info and len(cipher_info) >= 3 and isinstance(cipher_info[2], int)) else None
+            raw_bits = cipher_info[2] if (cipher_info and len(cipher_info) >= 3) else None
+            secret_bits = (
+                raw_bits
+                if (isinstance(raw_bits, int) and not isinstance(raw_bits, bool) and 1 <= raw_bits <= MAX_CIPHER_SECRET_BITS)
+                else None
+            )
 
             leaf_bytes = tls.getpeercert(binary_form=True)
             if not leaf_bytes:
@@ -217,9 +275,9 @@ def _single_tls_handshake(
 
             leaf_cert = parse_certificate(leaf_bytes)
             leaf_data = certificate_inventory(leaf_cert, now)
-            chain_status, chain_members, chain_limits = _extract_chain_metadata(tls, now)
+            leaf_fp = leaf_data["certificate"]["fingerprint_sha256"]
+            chain_status, chain_members, chain_limits = _extract_chain_metadata(tls, now, leaf_fp)
 
-            # For explicit version/cipher probes, confirm EXACT requested match.
             mismatch_reason = None
             if requested_version is not None and negotiated_version != requested_version:
                 mismatch_reason = f"Requested protocol {requested_version} but negotiated {negotiated_version}."
@@ -360,15 +418,17 @@ def inspect_tls_extended(
 ) -> dict[str, Any]:
     """Perform extended verified TLS discovery on one authorised endpoint.
 
-    Resolves the target once, pins all subsequent probes to the successfully
-    connected baseline socket address (preserving original hostname for SNI
-    and identity verification), enforces MAX_BASELINE_CONNECT_ATTEMPTS (4),
-    MAX_TOTAL_CONNECT_ATTEMPTS (12), MAX_TOTAL_PROBES (12), and one shared
-    monotonic deadline. Stops immediately if baseline verification fails.
+    Fails closed if TLS key logging is enabled (SSLKEYLOGFILE or
+    ctx.keylog_filename). Resolves target once, pins subsequent probes to the
+    connected baseline socket address while preserving original hostname for
+    SNI/identity verification, and preserves stronger local TLS policies.
     """
     host = validate_host(host)
     port = validate_port(port)
     timeout = validate_timeout(timeout)
+    # Fail closed before any DNS resolution or context creation if key logging is set.
+    _assert_no_env_keylog()
+
     deadline = time.monotonic() + timeout
 
     try:
@@ -382,13 +442,18 @@ def inspect_tls_extended(
     tcp_attempts = 0
     pinned_target: tuple[int, int, int, tuple] | None = None
     baseline_probe: dict[str, Any] | None = None
+    policy_min: ssl.TLSVersion | None = None
+    policy_max: ssl.TLSVersion | None = None
+    permitted_ciphers: set[str] = set()
 
     # Step 1: Baseline verified handshake (up to MAX_BASELINE_CONNECT_ATTEMPTS).
     for family, socktype, proto, _canon, sockaddr in addrinfo[:MAX_BASELINE_CONNECT_ATTEMPTS]:
         if tcp_attempts >= MAX_TOTAL_CONNECT_ATTEMPTS:
             break
+        ctx, eff_min, eff_max = _new_verified_context(_context_factory)
+        policy_min, policy_max = eff_min, eff_max
+        permitted_ciphers = _permitted_tls12_ciphers(ctx)
         tcp_attempts += 1
-        ctx = _new_verified_context(_context_factory)
         probe = _single_tls_handshake(
             family=family,
             socktype=socktype,
@@ -406,10 +471,7 @@ def inspect_tls_extended(
         if probe["outcome"] == "supported_verified":
             pinned_target = (family, socktype, proto, sockaddr)
             break
-        # Do NOT retry alternate addresses on certificate verification failure!
-        if probe["outcome"] == "verification_failed":
-            break
-        if probe["outcome"] == "timed_out":
+        if probe["outcome"] in {"verification_failed", "timed_out"}:
             break
 
     if baseline_probe is None:
@@ -418,14 +480,21 @@ def inspect_tls_extended(
     probes.append(baseline_probe)
     peer_ip = baseline_probe["connected_address"]
 
-    # If baseline failed (especially verification_failed), do NOT run optional probes.
-    if pinned_target is not None:
+    if pinned_target is not None and policy_min is not None and policy_max is not None:
         family, socktype, proto, sockaddr = pinned_target
 
-        # Step 2: Optional protocol version probes (TLS 1.3 and TLS 1.2 ONLY).
+        # Step 2: Optional protocol version probes (TLS 1.3 and TLS 1.2 ONLY,
+        # strictly respecting existing local minimum/maximum version bounds).
         if probe_versions:
             for ver in PROBED_TLS_VERSIONS:
                 pid = f"version:{ver}"
+                tls_ver = _VERSION_MAP[ver]
+                if tls_ver < policy_min or tls_ver > policy_max:
+                    probes.append(_skipped_probe(
+                        pid, "protocol_version", ver, None, "not_probed_policy",
+                        f"Protocol {ver} is excluded by the local TLS policy bounds.", peer_ip,
+                    ))
+                    continue
                 if len(probes) >= MAX_TOTAL_PROBES or tcp_attempts >= MAX_TOTAL_CONNECT_ATTEMPTS:
                     probes.append(_skipped_probe(
                         pid, "protocol_version", ver, None, "not_attempted_budget",
@@ -439,8 +508,7 @@ def inspect_tls_extended(
                     ))
                     continue
                 try:
-                    ctx = _new_verified_context(_context_factory)
-                    tls_ver = _VERSION_MAP[ver]
+                    ctx, _, _ = _new_verified_context(_context_factory)
                     ctx.minimum_version = tls_ver
                     ctx.maximum_version = tls_ver
                 except (ValueError, ssl.SSLError, OSError):
@@ -464,10 +532,18 @@ def inspect_tls_extended(
                     probe_kind="protocol_version",
                 ))
 
-        # Step 3: Optional TLS 1.2 cipher suite probes (exact allowlist only).
+        # Step 3: Optional TLS 1.2 cipher suite probes (respecting local version
+        # policy AND locally permitted TLS 1.2 ciphers).
         if probe_ciphers:
+            tls12_allowed = policy_min <= ssl.TLSVersion.TLSv1_2 <= policy_max
             for cipher_name in PROBED_TLS12_CIPHERS:
                 pid = f"cipher:TLSv1.2:{cipher_name}"
+                if not tls12_allowed or (permitted_ciphers and cipher_name not in permitted_ciphers):
+                    probes.append(_skipped_probe(
+                        pid, "tls12_cipher", "TLSv1.2", cipher_name, "not_probed_policy",
+                        f"Cipher {cipher_name} (TLSv1.2) is excluded by local TLS policy.", peer_ip,
+                    ))
+                    continue
                 if len(probes) >= MAX_TOTAL_PROBES or tcp_attempts >= MAX_TOTAL_CONNECT_ATTEMPTS:
                     probes.append(_skipped_probe(
                         pid, "tls12_cipher", "TLSv1.2", cipher_name, "not_attempted_budget",
@@ -481,7 +557,7 @@ def inspect_tls_extended(
                     ))
                     continue
                 try:
-                    ctx = _new_verified_context(_context_factory)
+                    ctx, _, _ = _new_verified_context(_context_factory)
                     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
                     ctx.maximum_version = ssl.TLSVersion.TLSv1_2
                     ctx.set_ciphers(cipher_name)
@@ -519,6 +595,7 @@ def inspect_tls_extended(
         "TLS 1.3 cipher suite enumeration is not configurable via Python stdlib ssl.SSLContext.set_ciphers().",
         "Key exchange named groups and hybrid PQC key establishment status are not exposed by Python stdlib ssl.",
         "TLS server identity verification does not imply client authentication or organisation-wide trust.",
+        "Fresh SSLContext instances prevent deliberate client-side session reuse; OP_NO_TICKET does not guarantee a remote TLS 1.3 server never sends session tickets.",
         "Failed probes never establish that a server does not support a protocol or cipher.",
         "source.connected_address records the resolved peer IP and is sensitive infrastructure metadata.",
     ]
@@ -551,8 +628,8 @@ def inspect_tls_extended(
         },
         "coverage": (
             "Extended verified TLS discovery (baseline handshake plus optional bounded "
-            "TLS 1.2/1.3 version and TLS 1.2 cipher probes). No insecure fallback or "
-            "application data exchange performed."
+            "TLS 1.2/1.3 version and TLS 1.2 cipher probes). No insecure fallback, "
+            "TLS key logging, or application data exchange performed."
         ),
         "limitations": limitations,
         "probes": probes,
