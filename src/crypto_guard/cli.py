@@ -7,6 +7,7 @@ from pathlib import Path
 from cryptography.exceptions import UnsupportedAlgorithm
 from . import __version__
 from .core import DiscoveryError, inspect_file, inspect_tls
+from .ssh import DEFAULT_SSH_PORT, DEFAULT_TIMEOUT_SECONDS, inspect_ssh
 
 
 def main(argv=None):
@@ -20,9 +21,34 @@ def main(argv=None):
     tls_cmd.add_argument("--port", type=int, default=443)
     tls_cmd.add_argument("--authorized", action="store_true", required=True,
                          help="Confirm explicit permission to connect to the target.")
+    ssh_cmd = commands.add_parser(
+        "ssh",
+        help="Observe advertised SSH-2 transport metadata on one explicitly authorised endpoint (Stage 1).",
+    )
+    ssh_cmd.add_argument("host")
+    ssh_cmd.add_argument("--port", type=int, default=DEFAULT_SSH_PORT)
+    ssh_cmd.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS,
+                         help="Overall socket observation deadline in seconds (0.5-30.0).")
+    ssh_cmd.add_argument(
+        "--include-banner",
+        action="store_true",
+        help="Privacy warning: include the sanitised raw SSH server identification banner in output.",
+    )
+    ssh_cmd.add_argument("--authorized", action="store_true", required=True,
+                         help="Confirm explicit permission to connect to the target.")
     args = parser.parse_args(argv)
     try:
-        result = inspect_file(args.path) if args.command == "certificate" else inspect_tls(args.host, args.port)
+        if args.command == "certificate":
+            result = inspect_file(args.path)
+        elif args.command == "tls":
+            result = inspect_tls(args.host, args.port)
+        else:
+            result = inspect_ssh(
+                args.host,
+                args.port,
+                timeout=args.timeout,
+                include_banner=args.include_banner,
+            )
     except (DiscoveryError, UnsupportedAlgorithm, ValueError, OSError):
         # Do not echo paths, certificate bytes, parser errors or environment details.
         print(json.dumps({"status": "error", "message": "Observation failed. Check input, permissions, connectivity and certificate validation."}), file=sys.stderr)

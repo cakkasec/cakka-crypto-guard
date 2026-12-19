@@ -6,7 +6,8 @@ Explicit operator scope -> collector -> metadata normalisation -> preliminary as
 
 - File collector: one operator-selected regular public certificate file, PEM or DER, no search of key stores or directories.
 - TLS collector: one DNS name or IP and TCP port, explicitly authorised by the operator. Verified handshake, no protocol downgrade or certificate-validation bypass.
-- Normalisation: source type, observation time, certificate SHA-256 fingerprint, validity window, public key family, key size where applicable, signature algorithm, and negotiated TLS version/cipher where observed. No certificate subjects, SANs, serial numbers, raw certificates, key bytes or secrets in results.
+- SSH collector (Stage 1): one DNS name or IP and TCP port, explicitly authorised by the operator. Read-only RFC 4253 identification string exchange and `SSH_MSG_KEXINIT` parsing only; no key exchange, host key size inspection, authentication or subprocess execution.
+- Normalisation: source type, observation time, certificate SHA-256 fingerprint, validity window, public key family, key size where applicable, signature algorithm, negotiated TLS version/cipher where observed, and advertised SSH algorithm lists/protocol extension indicators where observed. Raw SSH banners are omitted by default (`--include-banner` opt-in). No certificate subjects, SANs, serial numbers, raw certificates, key bytes or secrets in results.
 - Assessment: expiry status, short RSA keys and legacy signature hashes; indicative post-quantum classification of certificate public-key family (not the whole service). Unknowns stay unknown.
 - JSON output: custom prototype schema, not CycloneDX CBOM. A result for one endpoint is a snapshot, not an inventory of everything in use.
 
@@ -17,7 +18,9 @@ Explicit operator scope -> collector -> metadata normalisation -> preliminary as
 | Excessive scanning or unauthorised use | Explicit target, authorisation flag, no discovery ranges or automation by default. Operator still must obtain permission. |
 | Accidental sensitive file access | Only read operator-selected regular files with a size cap; reject PEM files containing material other than one certificate. Never supply private-key files. A mislabeled file may still be read into memory before rejection. |
 | Malformed certificates | Maintained parser, bounded inputs, fail closed, no raw parsing errors in the output. Parser bugs remain possible. |
-| Network interception | Standard certificate and hostname verification; unsuccessful handshake returns a generic error. Trust-store configuration matters. |
+| Network interception | Standard certificate and hostname verification for TLS; unsuccessful handshake returns a generic error. SSH Stage 1 performs no server identity verification and explicitly reports advertised-only data as unverified. |
+| Malformed or abusive SSH peers | Strict RFC 4253 bounds: max 8 pre-banner lines, 255-byte ID lines, 64 KiB packet limit, padding/alignment checks, name-list character/count caps, monotonic deadline, and zero retries. OS DNS resolution (`getaddrinfo`) may block beyond the socket deadline on some platforms. |
+| SSH extension misinterpretation | `ext-info-s` and `kex-strict-s-v00@openssh.com` are separated as protocol extension signals, not cryptographic algorithms. Presence does not prove full Terrapin immunity; absence alone does not establish exploitability. |
 | Sensitive inventories | Metadata minimisation; local stdout only; no telemetry; protect redirected reports and review before sharing. Endpoint identifiers and fingerprints may still reveal infrastructure. |
 | Misleading assessments | Findings tied to evidence; coverage limits and unknown classifications. No automatic remediation or compliance score. |
 | Supply chain | Minimal dependency; review package releases/licences; test before upgrading; do not install dependencies from unknown sources. |
