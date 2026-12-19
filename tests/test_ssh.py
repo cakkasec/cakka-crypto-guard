@@ -228,6 +228,7 @@ class SSHParserTest(unittest.TestCase):
         self.assertIn("does not verify", by_id["SSH_EXT_STRICT_KEX_PRESENT"]["detail"])
         self.assertIn("SSH_PQC_HYBRID_KEX_ADVERTISED", by_id)
         self.assertEqual(by_id["SSH_PQC_HYBRID_KEX_ADVERTISED"]["category"], "pqc_consideration")
+        self.assertIn("RFC 10042", by_id["SSH_PQC_HYBRID_KEX_ADVERTISED"]["reference"])
         self.assertEqual(assessment["algorithm_classifications"]["kex_algorithms"]["unknown"], ["mystery-kex@example.invalid"])
         self.assertEqual(assessment["algorithm_classifications"]["server_host_key_algorithms"]["unknown"], ["mystery-hk"])
 

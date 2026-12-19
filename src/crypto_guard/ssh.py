@@ -63,13 +63,23 @@ KNOWN_PROTOCOL_EXTENSIONS: dict[str, dict[str, str]] = {
 
 # Source-backed algorithm classifications for Stage 1 advertised lists.
 # Algorithms not present here MUST remain classified as "unknown".
-# Sources: RFC 9142, RFC 8758, RFC 8268, RFC 8332, NIST IR 8547 (final Oct 2026).
+# Sources: RFC 10042, RFC 9142, RFC 8758, RFC 8268, RFC 8332, NIST IR 8547 (final Oct 2026).
 KEX_CLASSIFICATIONS: dict[str, dict[str, str]] = {
-    # Hybrid post-quantum KEX (classical + PQ)
+    # Hybrid post-quantum KEX (classical + PQ, RFC 10042 / FIPS 203)
     "mlkem768x25519-sha256": {
         "status": "recommended_hybrid_pqc",
         "pqc_signal": "hybrid_pqc",
-        "reference": "draft-ietf-sshm-mlkem-hybrid-kex / FIPS 203",
+        "reference": "RFC 10042 / FIPS 203",
+    },
+    "mlkem768nistp256-sha256": {
+        "status": "recommended_hybrid_pqc",
+        "pqc_signal": "hybrid_pqc",
+        "reference": "RFC 10042 / FIPS 203",
+    },
+    "mlkem1024nistp384-sha384": {
+        "status": "recommended_hybrid_pqc",
+        "pqc_signal": "hybrid_pqc",
+        "reference": "RFC 10042 / FIPS 203",
     },
     "sntrup761x25519-sha512": {
         "status": "acceptable_hybrid_pqc",
@@ -170,11 +180,13 @@ HOST_KEY_CLASSIFICATIONS: dict[str, dict[str, str]] = {
         "status": "acceptable_classical",
         "pqc_signal": "classical_quantum_vulnerable",
         "reference": "RFC 8332",
+        "note": "Signature algorithm name only; does not verify RSA host key size or key strength.",
     },
     "rsa-sha2-512": {
         "status": "acceptable_classical",
         "pqc_signal": "classical_quantum_vulnerable",
         "reference": "RFC 8332",
+        "note": "Signature algorithm name only; does not verify RSA host key size or key strength.",
     },
     "ecdsa-sha2-nistp256": {
         "status": "acceptable_classical",
@@ -195,6 +207,7 @@ HOST_KEY_CLASSIFICATIONS: dict[str, dict[str, str]] = {
         "status": "legacy_deprecated",
         "pqc_signal": "classical_quantum_vulnerable",
         "reference": "RFC 8332 / RFC 8758 (SHA-1 signature)",
+        "note": "Signature algorithm name only; does not verify RSA host key size or key strength.",
     },
     "ssh-dss": {
         "status": "weak_deprecated",
@@ -718,7 +731,7 @@ def assess_ssh_observation(
                 "host authentication is quantum-resistant."
             ),
             hybrid_kex,
-            "NIST IR 8547 (final Oct 2026) / FIPS 203",
+            "RFC 10042 / NIST IR 8547 (final Oct 2026) / FIPS 203",
         )
     elif classical_kex and not unknown_kex:
         pqc_kex_signal = "classical_only_advertised"
@@ -786,6 +799,19 @@ def _build_ssh_result(
         "verified_host_keys": None,
         "host_key_sizes": "unknown_not_probed",
     }
+    if status == "partial":
+        coverage = (
+            "INCOMPLETE Stage 1 unauthenticated SSH observation "
+            "(identification string only; SSH_MSG_KEXINIT not observed). "
+            "Must not be interpreted as a complete or authenticated security assessment."
+        )
+    else:
+        coverage = (
+            "Stage 1 unauthenticated SSH transport metadata only "
+            "(identification string and advertised SSH_MSG_KEXINIT lists). "
+            "No key exchange, host key size inspection, authentication or "
+            "negotiation verification performed."
+        )
     return {
         "schema_version": "0.1-prototype",
         "tool_version": __version__,
@@ -794,12 +820,8 @@ def _build_ssh_result(
         "source": {"type": "ssh_endpoint", "host": host, "port": port},
         "status": status,
         "observation_completeness": completeness,
-        "coverage": (
-            "Stage 1 unauthenticated SSH transport metadata only "
-            "(identification string and advertised SSH_MSG_KEXINIT lists). "
-            "No key exchange, host key size inspection, authentication or "
-            "negotiation verification performed."
-        ),
+        "authenticated": False,
+        "coverage": coverage,
         "limitations": limitations,
         "ssh": ssh_info,
         "assessment": assessment,

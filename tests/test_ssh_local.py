@@ -110,6 +110,8 @@ class LocalSSHFixtureTest(unittest.TestCase):
         self.assertFalse(errors)
         self.assertEqual(res["status"], "partial")
         self.assertEqual(res["observation_completeness"], "identification_only")
+        self.assertFalse(res["authenticated"])
+        self.assertIn("INCOMPLETE", res["coverage"])
         self.assertIsNone(res["ssh"]["advertised_algorithms"])
 
     def test_partial_observation_on_unexpected_message(self):

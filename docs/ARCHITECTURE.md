@@ -19,11 +19,27 @@ Explicit operator scope -> collector -> metadata normalisation -> preliminary as
 | Accidental sensitive file access | Only read operator-selected regular files with a size cap; reject PEM files containing material other than one certificate. Never supply private-key files. A mislabeled file may still be read into memory before rejection. |
 | Malformed certificates | Maintained parser, bounded inputs, fail closed, no raw parsing errors in the output. Parser bugs remain possible. |
 | Network interception | Standard certificate and hostname verification for TLS; unsuccessful handshake returns a generic error. SSH Stage 1 performs no server identity verification and explicitly reports advertised-only data as unverified. |
-| Malformed or abusive SSH peers | Strict RFC 4253 bounds: max 8 pre-banner lines, 255-byte ID lines, 64 KiB packet limit, padding/alignment checks, name-list character/count caps, monotonic deadline, and zero retries. OS DNS resolution (`getaddrinfo`) may block beyond the socket deadline on some platforms. |
+| Malformed or abusive SSH peers | Bounded RFC 4253 parsing with project safety caps (detailed below), monotonic deadline, and zero retries. OS DNS resolution (`getaddrinfo`) may block beyond the socket deadline on some platforms. |
 | SSH extension misinterpretation | `ext-info-s` and `kex-strict-s-v00@openssh.com` are separated as protocol extension signals, not cryptographic algorithms. Presence does not prove full Terrapin immunity; absence alone does not establish exploitability. |
+| Partial SSH observations | Incomplete observations (`status: "partial"`, `authenticated: false`, `observation_completeness: "identification_only"`) explicitly state they must not be mistaken for complete or authenticated security assessments. |
 | Sensitive inventories | Metadata minimisation; local stdout only; no telemetry; protect redirected reports and review before sharing. Endpoint identifiers and fingerprints may still reveal infrastructure. |
 | Misleading assessments | Findings tied to evidence; coverage limits and unknown classifications. No automatic remediation or compliance score. |
 | Supply chain | Minimal dependency; review package releases/licences; test before upgrading; do not install dependencies from unknown sources. |
+
+### SSH Stage 1 parser limits: RFC-mandated vs project-specific
+
+| Limit | Value | Origin |
+| --- | --- | --- |
+| Identification string max length | `255` bytes (incl. CR LF) | RFC 4253 §4.2 |
+| Minimum packet alignment | `(4 + packet_length) % 8 == 0` | RFC 4253 §6 |
+| Minimum padding length | `>= 4` bytes | RFC 4253 §6 |
+| Minimum required accepted packet size | `>= 35000` bytes | RFC 4253 §6.1 (project cap `65536` satisfies this) |
+| Max pre-banner lines before `SSH-` | `8` lines | Project-specific safety limit (tarpit mitigation) |
+| Max binary packet length | `65536` bytes | Project-specific safety limit (memory bound) |
+| Max name-list byte length | `16384` bytes | Project-specific safety limit (allocation bound) |
+| Max algorithms per name-list | `256` entries | Project-specific safety limit (allocation bound) |
+| Max single algorithm name length | `128` bytes | Project-specific safety limit (allocation bound) |
+| Socket timeout / deadline | `0.5–30.0` seconds (default `5.0`) | Project-specific safety limit (note: `getaddrinfo` DNS may block longer) |
 
 ## Next architecture increments
 
