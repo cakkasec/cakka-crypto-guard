@@ -41,6 +41,11 @@ class LocalTLSTest(unittest.TestCase):
                 serialization.NoEncryption()))
             key_path.chmod(0o600)
             server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            # Keep the fixture deterministic across platforms. The scanner
+            # retains its normal secure TLS negotiation defaults. Suppress
+            # TLS 1.3 post-handshake tickets by using TLS 1.2 in this fixture.
+            server_context.minimum_version = ssl.TLSVersion.TLSv1_2
+            server_context.maximum_version = ssl.TLSVersion.TLSv1_2
             server_context.load_cert_chain(cert_path, key_path)
             client_context = ssl.create_default_context(cafile=str(cert_path))
             errors = []
@@ -66,7 +71,7 @@ class LocalTLSTest(unittest.TestCase):
                         result = inspect_tls("127.0.0.1", port)
                     self.assertEqual(result["status"], "observed")
                     self.assertEqual(result["negotiated_tls"]["peer_validation"], "verified_by_runtime")
-                    self.assertIn(result["negotiated_tls"]["version"], {"TLSv1.2", "TLSv1.3"})
+                    self.assertEqual(result["negotiated_tls"]["version"], "TLSv1.2")
                     self.assertEqual(result["certificate"]["public_key_family"], "RSA")
                 finally:
                     thread.join(6)
