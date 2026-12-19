@@ -10,7 +10,7 @@ IT and security teams, particularly resource-constrained organisations in Myanma
 
 ## Getting started
 
-Install the versioned developer preview from its GitHub release tag (available once the release is published).
+Install the versioned developer preview from its GitHub release tag (available once the release is published).  New to cryptographic inventory? Start with the practical use cases and a small authorised pilot.
 
 Requires Python 3.11–3.13. Installation may require network access to obtain the Python dependency. Scans are local except for explicitly authorised TLS or SSH connections; no vendor account is needed.
 
@@ -62,8 +62,7 @@ Both TLS commands refuse TLS key logging configuration and require certificate a
 Discover public X.509 certificate metadata in an explicitly selected local directory on Linux or macOS (Phase 1C-A1, `0.2-local-certificates`):
 
 ```bash
-crypto-guard certificates-local /path/to/public-certs --authorized --confirm-local
-crypto-guard certificates-local /path/to/public-certs --authorized --confirm-local --recursive --include-paths
+crypto-guard certificates-local /path/to/public-certs --authorized --confirm-localcrypto-guard certificates-local /path/to/public-certs --authorized --confirm-local --recursive --include-paths
 ```
 
 Supply an absolute real path without symlink components. On macOS, use `cd /path/to/public-certs && pwd -P` to obtain the real path (for example `/private/var/...` rather than `/var/...`). Phase 1C-A1 supports Linux and macOS only using descriptor-relative no-follow traversal (`dir_fd`, `O_NOFOLLOW`, `O_DIRECTORY`, `O_NONBLOCK`); Windows and unsupported runtimes fail safely before traversal. Resource limits: 1,000 entries, 500 open attempts, depth 4 (recursive), 1 MiB/file, 32 MiB aggregate read, 100 certs/bundle, 500 parse attempts/occurrences, 30s cooperative work budget, and 1,792 KiB serialized output. `--include-paths` emits validated relative paths in raw output only and is always stripped during inventory ingestion and `shareable` export.
@@ -91,6 +90,7 @@ Create the reports directory yourself first. Inventory data is sensitive. Do not
 - [Technical architecture and threat model](docs/ARCHITECTURE.md)
 - [Development roadmap](docs/ROADMAP.md)
 - [Offline quick-start](docs/QUICKSTART.md)
+- [Use cases](docs/USE_CASES.md)
 - [Release notes](CHANGELOG.md)
 - [Privacy](PRIVACY.md)
 - [Vulnerability reporting](SECURITY.md)
