@@ -10,7 +10,7 @@ IT and security teams, particularly resource-constrained organisations in Myanma
 
 ## Getting started
 
-Install the versioned developer preview from its GitHub release tag (available once the release is published).
+Install the versioned developer preview from its GitHub release tag (available once the release is published).  New to cryptographic inventory? Start with the practical use cases and a small authorised pilot.
 
 Requires Python 3.11–3.13. Installation may require network access to obtain the Python dependency. Scans are local except for explicitly authorised TLS or SSH connections; no vendor account is needed.
 
@@ -91,6 +91,7 @@ Create the reports directory yourself first. Inventory data is sensitive. Do not
 - [Technical architecture and threat model](docs/ARCHITECTURE.md)
 - [Development roadmap](docs/ROADMAP.md)
 - [Offline quick-start](docs/QUICKSTART.md)
+- [Use cases](docs/USE_CASES.md)
 - [Release notes](CHANGELOG.md)
 - [Privacy](PRIVACY.md)
 - [Vulnerability reporting](SECURITY.md)
