@@ -8,6 +8,7 @@ from cryptography.exceptions import UnsupportedAlgorithm
 from . import __version__
 from .core import DiscoveryError, inspect_file, inspect_tls
 from .inventory import import_snapshot_files
+from .local_certificates import discover_local_certificates
 from .ssh import DEFAULT_SSH_PORT, DEFAULT_TIMEOUT_SECONDS, inspect_ssh
 from .tls_extended import DEFAULT_TLS_PORT, inspect_tls_extended
 
@@ -62,6 +63,19 @@ def main(argv=None):
                          help="Export profile: 'local' (default) or 'shareable' (randomised pseudonyms).")
     inv_cmd.add_argument("--scope", default=None,
                          help="Optional declared assessment scope description.")
+    local_cmd = commands.add_parser(
+        "certificates-local",
+        help="Bounded read-only public certificate directory discovery (Linux/macOS only, Phase 1C-A1).",
+    )
+    local_cmd.add_argument("directory", type=str)
+    local_cmd.add_argument("--authorized", action="store_true", required=True,
+                           help="Confirm explicit permission to read the selected directory.")
+    local_cmd.add_argument("--confirm-local", action="store_true", required=True,
+                           help="Confirm the selected directory is local (not a remote/network mount).")
+    local_cmd.add_argument("--recursive", action="store_true",
+                           help="Traverse subdirectories up to depth 4 (disabled by default).")
+    local_cmd.add_argument("--include-paths", action="store_true",
+                           help="Include validated relative paths in raw output (always stripped from shareable export).")
     args = parser.parse_args(argv)
     try:
         if args.command == "certificate":
@@ -82,6 +96,12 @@ def main(argv=None):
                 args.port,
                 timeout=args.timeout,
                 include_banner=args.include_banner,
+            )
+        elif args.command == "certificates-local":
+            result = discover_local_certificates(
+                args.directory,
+                recursive=args.recursive,
+                include_paths=args.include_paths,
             )
         else:
             result = import_snapshot_files(

@@ -24,6 +24,24 @@ from typing import Any
 
 from . import __version__
 from .core import DiscoveryError
+from .local_certificates import (
+    ENTRY_OUTCOMES_SET,
+    FIXED_CERT_FINDINGS,
+    INTENTIONAL_EXCLUSIONS,
+    LOCAL_CERTS_SCHEMA_VERSION,
+    MAX_CANDIDATE_OPEN_ATTEMPTS,
+    MAX_CERT_OCCURRENCES,
+    MAX_CERT_PARSE_ATTEMPTS,
+    MAX_CERTS_PER_BUNDLE,
+    MAX_ENTRIES_EXAMINED,
+    MAX_FILE_BYTES,
+    MAX_RECURSIVE_DEPTH,
+    MAX_SERIALIZED_BYTES,
+    MAX_TOTAL_BYTES_READ,
+    STOP_REASONS,
+    _safe_relative_path,
+    _serialize_snapshot,
+)
 from .ssh import (
     COMPRESSION_CLASSIFICATIONS,
     ENCRYPTION_CLASSIFICATIONS,
@@ -44,7 +62,11 @@ from .tls_extended import (
 )
 
 INVENTORY_SCHEMA_VERSION = "0.2-inventory"
-SUPPORTED_INPUT_SCHEMAS = frozenset({"0.1-prototype", TLS_EXTENDED_SCHEMA_VERSION})
+SUPPORTED_INPUT_SCHEMAS = frozenset({
+    "0.1-prototype",
+    TLS_EXTENDED_SCHEMA_VERSION,
+    LOCAL_CERTS_SCHEMA_VERSION,
+})
 
 MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024           # 2 MiB per file
 MAX_CUMULATIVE_IMPORT_BYTES = 16 * 1024 * 1024  # 16 MiB total
@@ -142,6 +164,7 @@ _VALID_COMPLETENESS = frozenset({
     "single_certificate",
     "leaf_and_negotiated_tls",
     "banner_and_kexinit",
+    "selected_scope_enumerated",
     "identification_only",
     "failed",
     "incomplete",
@@ -150,6 +173,7 @@ _COMPLETE_COMPLETENESS_VALUES = frozenset({
     "single_certificate",
     "leaf_and_negotiated_tls",
     "banner_and_kexinit",
+    "selected_scope_enumerated",
 })
 _VALID_REPORTED_PEER_VALIDATION = frozenset({"verified_by_runtime", "unverified", "failed"})
 _VALID_VERIFICATION_STATUSES = frozenset({
@@ -188,15 +212,16 @@ _VALID_CHAIN_STATUSES = frozenset({
 _VALID_PROBE_KINDS = frozenset({"baseline", "protocol_version", "tls12_cipher"})
 _VALID_SOURCE_TYPES = frozenset({
     "public_certificate_file",
+    "local_certificate_directory",
     "tls_endpoint",
     "ssh_endpoint",
     "unknown_legacy_error",
 })
 _VALID_COLLECTORS = frozenset({
-    "certificate_file", "tls_verified", "tls_extended", "ssh_stage1", "unknown_legacy_error",
+    "certificate_file", "local_certificates", "tls_verified", "tls_extended", "ssh_stage1", "unknown_legacy_error",
 })
 _VALID_ORIGINATING_COLLECTORS = frozenset({
-    "public_certificate_file", "tls_endpoint", "ssh_endpoint", "legacy_cli_error",
+    "public_certificate_file", "local_certificate_directory", "tls_endpoint", "ssh_endpoint", "legacy_cli_error",
 })
 _VALID_INGESTION_METHODS = frozenset({"direct_adapter", "offline_json_file", "trusted_runtime"})
 _VALID_CLASSIFICATIONS = frozenset({
@@ -789,6 +814,302 @@ def _validate_tls_extended_record(record: dict[str, Any]) -> dict[str, Any]:
     return record
 
 
+_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
+_LC_TOP_KEYS = frozenset({
+    "schema_version",
+    "tool_version",
+    "observed_at",
+    "source",
+    "status",
+    "observation_completeness",
+    "authenticated",
+    "scope",
+    "coverage",
+    "entries",
+})
+_LC_SOURCE_KEYS = frozenset({"type", "scan_id", "platform"})
+_LC_SCOPE_KEYS = frozenset({"recursive", "include_paths", "local_confirmed"})
+_LC_COVERAGE_KEYS = frozenset({
+    "stop_reason",
+    "entries_examined",
+    "candidate_open_attempts",
+    "bytes_read",
+    "certificate_parse_attempts",
+    "certificate_occurrences",
+    "outcome_counts",
+})
+_LC_ENTRY_KEYS = frozenset({
+    "entry_id",
+    "depth",
+    "outcome",
+    "relative_path",
+    "candidate_open_attempted",
+    "bytes_read",
+    "certificate_parse_attempts",
+    "certificates",
+})
+_LC_OCC_KEYS = frozenset({"certificate", "findings"})
+_LC_FINDING_KEYS = frozenset({"rule_id", "severity", "detail"})
+
+
+_VERSION_TOKEN_RE = re.compile(r"^[A-Za-z0-9._+-]{1,32}$")
+_OID_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)+$")
+_SIG_HASH_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
+
+
+def _require_exact_keys(obj: dict[str, Any], expected: frozenset[str], label: str) -> None:
+    keys = set(obj.keys())
+    if keys != expected:
+        raise DiscoveryError(f"Missing or unexpected field(s) in {label}.")
+
+
+def _require_utc_timestamp(value: Any, label: str) -> str:
+    if not isinstance(value, str) or len(value) > 40 or not value.isascii():
+        raise DiscoveryError(f"Invalid UTC timestamp for {label}.")
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        raise DiscoveryError(f"Invalid UTC timestamp for {label}.") from None
+    offset = dt.utcoffset()
+    if offset is None or offset.total_seconds() != 0:
+        raise DiscoveryError(f"Timestamp for {label} must include explicit UTC offset.")
+    return value
+
+
+def _validate_lc_certificate_dict(cert: Any, label: str) -> None:
+    if not isinstance(cert, dict):
+        raise DiscoveryError(f"{label} must be a JSON object.")
+    _require_exact_keys(cert, _CERT_KEYS, label)
+    fp = _require_str(cert.get("fingerprint_sha256"), f"{label}.fingerprint_sha256")
+    if fp is None or not _HEX64_RE.fullmatch(fp):
+        raise DiscoveryError(f"Invalid {label} SHA-256 fingerprint.")
+    nb = _require_utc_timestamp(cert.get("not_before"), f"{label}.not_before")
+    na = _require_utc_timestamp(cert.get("not_after"), f"{label}.not_after")
+    if datetime.fromisoformat(na) < datetime.fromisoformat(nb):
+        raise DiscoveryError(f"{label}.not_after must not precede not_before.")
+    family = _require_str(cert.get("public_key_family"), f"{label}.public_key_family")
+    if family not in _VALID_PUBLIC_KEY_FAMILIES:
+        raise DiscoveryError(f"Invalid {label}.public_key_family.")
+    bits = _require_int(cert.get("public_key_bits"), f"{label}.public_key_bits", allow_none=True)
+    if family in {"Ed25519", "Ed448"}:
+        if bits is not None:
+            raise DiscoveryError(f"{label}.public_key_bits must be null for {family}.")
+    elif family in {"RSA", "EC", "DSA"}:
+        if bits is None or not 1 <= bits <= MAX_KEY_BITS:
+            raise DiscoveryError(f"Invalid {label}.public_key_bits for {family}.")
+    elif bits is not None and not 1 <= bits <= MAX_KEY_BITS:
+        raise DiscoveryError(f"Invalid {label}.public_key_bits.")
+    oid = _require_str(cert.get("signature_algorithm_oid"), f"{label}.signature_algorithm_oid")
+    if oid is None or len(oid) > 128 or not _OID_RE.fullmatch(oid):
+        raise DiscoveryError(f"Invalid {label}.signature_algorithm_oid.")
+    sig_hash = _require_str(cert.get("signature_hash"), f"{label}.signature_hash", allow_none=True)
+    if sig_hash is not None and not _SIG_HASH_RE.fullmatch(sig_hash):
+        raise DiscoveryError(f"Invalid {label}.signature_hash.")
+    pqc = _require_str(cert.get("pqc_public_key_signal"), f"{label}.pqc_public_key_signal")
+    expected_pqc = "classical_quantum_vulnerable" if family != "unknown" else "unknown"
+    if pqc != expected_pqc:
+        raise DiscoveryError(f"Inconsistent {label}.pqc_public_key_signal for key family.")
+
+
+def _validate_local_certificates_record(record: dict[str, Any]) -> dict[str, Any]:
+    _require_exact_keys(record, _LC_TOP_KEYS, "local_certificates_snapshot")
+    if len(_serialize_snapshot(record)) > MAX_SERIALIZED_BYTES:
+        raise DiscoveryError("0.2-local-certificates snapshot exceeds serialized size limit.")
+    tool_version = _require_str(record.get("tool_version"), "tool_version")
+    if tool_version is None or not _VERSION_TOKEN_RE.fullmatch(tool_version):
+        raise DiscoveryError("Invalid tool_version token.")
+    _require_utc_timestamp(record.get("observed_at"), "observed_at")
+    status = _require_str(record.get("status"), "status")
+    completeness = _require_str(record.get("observation_completeness"), "observation_completeness")
+    if status not in {"observed", "partial", "error"}:
+        raise DiscoveryError("Invalid status in 0.2-local-certificates.")
+    if completeness not in {"selected_scope_enumerated", "incomplete", "failed"}:
+        raise DiscoveryError("Invalid observation_completeness in 0.2-local-certificates.")
+    if record.get("authenticated") is not False:
+        raise DiscoveryError("0.2-local-certificates authenticated must be false.")
+
+    source = record.get("source")
+    if not isinstance(source, dict):
+        raise DiscoveryError("source must be an object.")
+    _require_exact_keys(source, _LC_SOURCE_KEYS, "source")
+    if _require_str(source.get("type"), "source.type") != "local_certificate_directory":
+        raise DiscoveryError("source.type must be local_certificate_directory.")
+    scan_id = _require_str(source.get("scan_id"), "source.scan_id")
+    if scan_id is None or not _HEX32_RE.fullmatch(scan_id):
+        raise DiscoveryError("source.scan_id must be 32 lowercase hex characters.")
+    platform_val = _require_str(source.get("platform"), "source.platform")
+    if platform_val not in {"linux", "macos"}:
+        raise DiscoveryError("source.platform must be linux or macos in Phase 1C-A1.")
+
+    scope = record.get("scope")
+    if not isinstance(scope, dict):
+        raise DiscoveryError("scope must be an object.")
+    _require_exact_keys(scope, _LC_SCOPE_KEYS, "scope")
+    recursive = _require_bool(scope.get("recursive"), "scope.recursive")
+    _require_bool(scope.get("include_paths"), "scope.include_paths")
+    if scope.get("local_confirmed") is not True:
+        raise DiscoveryError("scope.local_confirmed must be true.")
+
+    cov = record.get("coverage")
+    if not isinstance(cov, dict):
+        raise DiscoveryError("coverage must be an object.")
+    _require_exact_keys(cov, _LC_COVERAGE_KEYS, "coverage")
+    stop_reason = _require_str(cov.get("stop_reason"), "coverage.stop_reason")
+    if stop_reason not in STOP_REASONS:
+        raise DiscoveryError("Invalid coverage.stop_reason.")
+    entries_examined = _require_int(cov.get("entries_examined"), "coverage.entries_examined")
+    open_attempts = _require_int(cov.get("candidate_open_attempts"), "coverage.candidate_open_attempts")
+    bytes_read = _require_int(cov.get("bytes_read"), "coverage.bytes_read")
+    parse_attempts = _require_int(cov.get("certificate_parse_attempts"), "coverage.certificate_parse_attempts")
+    cert_occs = _require_int(cov.get("certificate_occurrences"), "coverage.certificate_occurrences")
+    if (
+        entries_examined is None or not 0 <= entries_examined <= MAX_ENTRIES_EXAMINED
+        or open_attempts is None or not 0 <= open_attempts <= MAX_CANDIDATE_OPEN_ATTEMPTS
+        or bytes_read is None or not 0 <= bytes_read <= MAX_TOTAL_BYTES_READ
+        or parse_attempts is None or not 0 <= parse_attempts <= MAX_CERT_PARSE_ATTEMPTS
+        or cert_occs is None or not 0 <= cert_occs <= MAX_CERT_OCCURRENCES
+    ):
+        raise DiscoveryError("Coverage counter outside allowed bounds.")
+
+    oc = cov.get("outcome_counts")
+    if not isinstance(oc, dict) or set(oc.keys()) != ENTRY_OUTCOMES_SET:
+        raise DiscoveryError("coverage.outcome_counts must contain exact outcome enum keys.")
+    for k, v in oc.items():
+        iv = _require_int(v, f"outcome_counts.{k}")
+        if iv is None or iv < 0:
+            raise DiscoveryError("Outcome count must be a non-negative integer.")
+
+    entries = record.get("entries")
+    if not isinstance(entries, list) or len(entries) > MAX_ENTRIES_EXAMINED:
+        raise DiscoveryError("entries must be a bounded list.")
+    if len(entries) != entries_examined:
+        raise DiscoveryError("coverage.entries_examined does not match len(entries).")
+
+    sum_opens = 0
+    sum_bytes = 0
+    sum_parses = 0
+    sum_occs = 0
+    computed_counts = {k: 0 for k in ENTRY_OUTCOMES_SET}
+
+    for idx, entry in enumerate(entries, start=1):
+        if not isinstance(entry, dict):
+            raise DiscoveryError("entry must be an object.")
+        _require_exact_keys(entry, _LC_ENTRY_KEYS, "entry")
+        eid = _require_int(entry.get("entry_id"), "entry.entry_id")
+        if eid != idx:
+            raise DiscoveryError("entry.entry_id must be consecutive starting at 1.")
+        depth = _require_int(entry.get("depth"), "entry.depth")
+        if depth is None or not 1 <= depth <= MAX_RECURSIVE_DEPTH:
+            raise DiscoveryError("entry.depth outside allowed bounds.")
+        if not recursive and depth != 1:
+            raise DiscoveryError("Non-recursive scan entry depth must be 1.")
+        outcome = _require_str(entry.get("outcome"), "entry.outcome")
+        if outcome not in ENTRY_OUTCOMES_SET:
+            raise DiscoveryError("Invalid entry.outcome.")
+        computed_counts[outcome] += 1
+
+        rel_path = entry.get("relative_path")
+        if rel_path is not None:
+            if not isinstance(rel_path, str):
+                raise DiscoveryError("entry.relative_path must be string or null.")
+            if not scope.get("include_paths"):
+                raise DiscoveryError("entry.relative_path must be null when include_paths is false.")
+            if _safe_relative_path(tuple(rel_path.split("/"))) != rel_path:
+                raise DiscoveryError("Invalid entry.relative_path format.")
+
+        open_att = _require_bool(entry.get("candidate_open_attempted"), "entry.candidate_open_attempted")
+        ebytes = _require_int(entry.get("bytes_read"), "entry.bytes_read")
+        eparses = _require_int(entry.get("certificate_parse_attempts"), "entry.certificate_parse_attempts")
+        if ebytes is None or not 0 <= ebytes <= MAX_FILE_BYTES + 1:
+            raise DiscoveryError("entry.bytes_read outside allowed bounds.")
+        if eparses is None or not 0 <= eparses <= MAX_CERTS_PER_BUNDLE:
+            raise DiscoveryError("entry.certificate_parse_attempts outside allowed bounds.")
+
+        certs = entry.get("certificates")
+        if not isinstance(certs, list) or len(certs) > MAX_CERTS_PER_BUNDLE:
+            raise DiscoveryError("entry.certificates must be a bounded list.")
+
+        if not open_att and (ebytes != 0 or eparses != 0):
+            raise DiscoveryError("Unopened entry must not report bytes read or parse attempts.")
+        if eparses > 0 and ebytes == 0:
+            raise DiscoveryError("Parse attempts require non-zero bytes read.")
+
+        if outcome == "observed":
+            if not open_att or ebytes <= 0 or not certs or eparses != len(certs):
+                raise DiscoveryError("observed entry has inconsistent work counters or certificates.")
+        elif certs:
+            raise DiscoveryError("Non-observed entry must not contain certificate evidence.")
+
+        if outcome in {"directory_opened", "directory_enumeration_failed"}:
+            if open_att or ebytes != 0 or eparses != 0:
+                raise DiscoveryError("Directory entry must not report file open, read, or parse work.")
+        elif outcome in INTENTIONAL_EXCLUSIONS and (ebytes != 0 or eparses != 0):
+            raise DiscoveryError("Excluded entry must not report bytes read or parse attempts.")
+        elif outcome == "invalid_format":
+            if not open_att:
+                raise DiscoveryError("invalid_format entry requires an opened file.")
+        elif outcome in {"bundle_too_large", "metadata_unsupported"}:
+            if not open_att or ebytes <= 0:
+                raise DiscoveryError(f"{outcome} entry requires an opened file with bytes read.")
+        elif outcome == "omitted_output_budget":
+            if rel_path is not None:
+                raise DiscoveryError("omitted_output_budget entry must not include relative_path.")
+        elif outcome == "file_too_large" and eparses != 0:
+            raise DiscoveryError("file_too_large entry must not report parse attempts.")
+
+        for occ in certs:
+            if not isinstance(occ, dict):
+                raise DiscoveryError("certificate occurrence must be an object.")
+            _require_exact_keys(occ, _LC_OCC_KEYS, "certificate_occurrence")
+            _validate_lc_certificate_dict(occ.get("certificate"), "occurrence.certificate")
+            fnds = occ.get("findings")
+            if not isinstance(fnds, list) or len(fnds) > len(FIXED_CERT_FINDINGS):
+                raise DiscoveryError("occurrence.findings must be a bounded list.")
+            seen_rules: set[str] = set()
+            for fnd in fnds:
+                if not isinstance(fnd, dict):
+                    raise DiscoveryError("occurrence finding must be an object.")
+                _require_exact_keys(fnd, _LC_FINDING_KEYS, "occurrence.finding")
+                rid = _require_str(fnd.get("rule_id"), "finding.rule_id")
+                sev = _require_str(fnd.get("severity"), "finding.severity")
+                det = _require_str(fnd.get("detail"), "finding.detail")
+                if rid not in FIXED_CERT_FINDINGS or rid in seen_rules:
+                    raise DiscoveryError("Unknown or duplicate certificate finding rule_id.")
+                exp_sev, exp_det = FIXED_CERT_FINDINGS[rid]
+                if sev != exp_sev or det != exp_det:
+                    raise DiscoveryError("Certificate finding severity or detail mismatch.")
+                seen_rules.add(rid)
+
+        sum_opens += 1 if open_att else 0
+        sum_bytes += ebytes
+        sum_parses += eparses
+        sum_occs += len(certs)
+
+    if (
+        sum_opens != open_attempts
+        or sum_bytes != bytes_read
+        or sum_parses != parse_attempts
+        or sum_occs != cert_occs
+        or computed_counts != oc
+    ):
+        raise DiscoveryError("Coverage counters do not match entry totals.")
+
+    if stop_reason == "root_enumeration_error" and entries_examined == 0:
+        exp_status, exp_comp = "error", "failed"
+    elif stop_reason != "finished" or any(
+        e["outcome"] not in (INTENTIONAL_EXCLUSIONS | {"observed", "directory_opened"})
+        for e in entries
+    ):
+        exp_status, exp_comp = "partial", "incomplete"
+    else:
+        exp_status, exp_comp = "observed", "selected_scope_enumerated"
+
+    if status != exp_status or completeness != exp_comp:
+        raise DiscoveryError("Top-level status or completeness contradicts scan entries/stop_reason.")
+
+    return record
+
+
 def validate_snapshot_record(record: dict[str, Any]) -> dict[str, Any]:
     """Validate a collector record dict against strict semantic & schema rules."""
     if not isinstance(record, dict):
@@ -805,6 +1126,8 @@ def validate_snapshot_record(record: dict[str, Any]) -> dict[str, Any]:
     schema = _require_str(record.get("schema_version"), "schema_version")
     if schema == TLS_EXTENDED_SCHEMA_VERSION:
         return _validate_tls_extended_record(record)
+    if schema == LOCAL_CERTS_SCHEMA_VERSION:
+        return _validate_local_certificates_record(record)
     if schema not in SUPPORTED_INPUT_SCHEMAS:
         raise DiscoveryError("Unsupported snapshot schema_version.")
 
@@ -1232,6 +1555,8 @@ class InventoryBuilder:
             obs_id = self._ingest_legacy_error(batch, record, ingestion_method)
         elif record.get("schema_version") == TLS_EXTENDED_SCHEMA_VERSION:
             obs_id = self._ingest_tls_extended(batch, record, ingestion_method, trusted_runtime)
+        elif record.get("schema_version") == LOCAL_CERTS_SCHEMA_VERSION:
+            obs_id = self._ingest_local_certificates(batch, record, ingestion_method, trusted_runtime)
         else:
             source_type = record["source"]["type"]
             if source_type == "public_certificate_file":
@@ -1735,6 +2060,186 @@ class InventoryBuilder:
                 )
         return first_obs_id
 
+    def _ingest_local_certificates(
+        self,
+        batch: _StagingBatch,
+        record: dict[str, Any],
+        ingestion_method: str,
+        trusted_runtime: bool,
+    ) -> str:
+        # Canonical path-free evidence digest (excludes relative_path and include_paths).
+        sanitised_for_digest = {
+            "schema_version": record["schema_version"],
+            "observed_at": record["observed_at"],
+            "scan_id": record["source"]["scan_id"],
+            "platform": record["source"]["platform"],
+            "status": record["status"],
+            "observation_completeness": record["observation_completeness"],
+            "recursive": record["scope"]["recursive"],
+            "coverage": record["coverage"],
+            "entries": [
+                {
+                    "entry_id": e["entry_id"],
+                    "depth": e["depth"],
+                    "outcome": e["outcome"],
+                    "candidate_open_attempted": e["candidate_open_attempted"],
+                    "bytes_read": e["bytes_read"],
+                    "certificate_parse_attempts": e["certificate_parse_attempts"],
+                    "certificates": e["certificates"],
+                }
+                for e in record["entries"]
+            ],
+        }
+        evidence_digest = hashlib.sha256(canonical_json_bytes(sanitised_for_digest)).hexdigest()
+        src_core = {
+            "source_type": "local_certificate_directory",
+            "scan_id": record["source"]["scan_id"],
+            "platform": record["source"]["platform"],
+            "evidence_digest": evidence_digest,
+            "host": None,
+            "port": None,
+            "source_label": None,
+        }
+        src_id = deterministic_id("source", src_core)
+        batch.add_source(src_id, {"source_id": src_id, **src_core})
+
+        ver_status_ok = "parsed_unverified" if trusted_runtime else "imported_claim_unverified"
+        ver_context_ok = "certificate_parsing" if trusted_runtime else "imported_collector_claim"
+
+        cov = record["coverage"]
+        summary_obs_core = {
+            "source_id": src_id,
+            "collector": "local_certificates",
+            "originating_collector": "local_certificate_directory",
+            "ingestion_method": ingestion_method,
+            "observed_at": record["observed_at"],
+            "status": record["status"],
+            "observation_completeness": record["observation_completeness"],
+            "independently_verified": False,
+            "authenticated": False,
+            "reported_peer_validation": None,
+            "reported_server_identity_verified": False,
+            "reported_client_authenticated": False,
+            "verification_status": ver_status_ok,
+            "verification_context": ver_context_ok,
+            "confidence": "observed" if record["status"] == "observed" else "unknown",
+            "pqc_public_key_signal": None,
+            "certificate_asset_id": None,
+            "connected_address": None,
+            "raw_banner": None,
+            "rules_version": None,
+            "source_schema_version": LOCAL_CERTS_SCHEMA_VERSION,
+            "evidence_summary": {
+                "kind": "scan_summary",
+                "stop_reason": cov["stop_reason"],
+                "entries_examined": cov["entries_examined"],
+                "certificate_occurrences": cov["certificate_occurrences"],
+                "outcome_counts": dict(cov["outcome_counts"]),
+                "recursive": record["scope"]["recursive"],
+            },
+            "limitations": [
+                "Local public certificate file metadata only; presence does not establish trust, deployment, or private-key possession.",
+                "Relative paths are stripped during inventory ingestion.",
+            ],
+        }
+        summary_obs_id = deterministic_id("observation", summary_obs_core)
+        batch.add_observation(summary_obs_id, {"observation_id": summary_obs_id, **summary_obs_core})
+        self._add_relationship(batch, summary_obs_id, "observed_by", src_id, summary_obs_id)
+
+        for entry in record["entries"]:
+            outcome = entry["outcome"]
+            if outcome == "observed":
+                for cert_idx, occ in enumerate(entry["certificates"]):
+                    cert_raw = occ["certificate"]
+                    asset_id = self._add_certificate_asset(batch, cert_raw)
+                    occ_obs_core = {
+                        "source_id": src_id,
+                        "collector": "local_certificates",
+                        "originating_collector": "local_certificate_directory",
+                        "ingestion_method": ingestion_method,
+                        "observed_at": record["observed_at"],
+                        "status": "observed",
+                        "observation_completeness": "single_certificate",
+                        "independently_verified": False,
+                        "authenticated": False,
+                        "reported_peer_validation": None,
+                        "reported_server_identity_verified": False,
+                        "reported_client_authenticated": False,
+                        "verification_status": ver_status_ok,
+                        "verification_context": ver_context_ok,
+                        "confidence": "observed",
+                        "pqc_public_key_signal": cert_raw.get("pqc_public_key_signal", "unknown"),
+                        "certificate_asset_id": asset_id,
+                        "connected_address": None,
+                        "raw_banner": None,
+                        "rules_version": None,
+                        "source_schema_version": LOCAL_CERTS_SCHEMA_VERSION,
+                        "evidence_summary": {
+                            "kind": "certificate_occurrence",
+                            "entry_id": entry["entry_id"],
+                            "certificate_index": cert_idx,
+                            "certificate_fingerprint_sha256": cert_raw["fingerprint_sha256"],
+                        },
+                        "limitations": [
+                            "Local public certificate file metadata only; no chain or trust validation performed.",
+                        ],
+                    }
+                    occ_obs_id = deterministic_id("observation", occ_obs_core)
+                    batch.add_observation(occ_obs_id, {"observation_id": occ_obs_id, **occ_obs_core})
+                    self._add_relationship(batch, occ_obs_id, "observed_by", src_id, occ_obs_id)
+                    self._add_relationship(
+                        batch,
+                        src_id,
+                        "contains_public_certificate",
+                        asset_id,
+                        occ_obs_id,
+                        context={
+                            "usage_role": "public_certificate_metadata",
+                            "verification_status": ver_status_ok,
+                            "verification_context": ver_context_ok,
+                            "pqc_public_key_signal": cert_raw.get("pqc_public_key_signal", "unknown"),
+                        },
+                    )
+                    for finding in occ["findings"]:
+                        self._add_finding(
+                            batch, finding, occ_obs_id, "asset", asset_id, {}, ver_status_ok
+                        )
+            elif outcome not in (INTENTIONAL_EXCLUSIONS | {"directory_opened"}):
+                err_obs_core = {
+                    "source_id": src_id,
+                    "collector": "local_certificates",
+                    "originating_collector": "local_certificate_directory",
+                    "ingestion_method": ingestion_method,
+                    "observed_at": record["observed_at"],
+                    "status": "error" if outcome == "inaccessible" else "partial",
+                    "observation_completeness": "failed" if outcome == "inaccessible" else "incomplete",
+                    "independently_verified": False,
+                    "authenticated": False,
+                    "reported_peer_validation": None,
+                    "reported_server_identity_verified": False,
+                    "reported_client_authenticated": False,
+                    "verification_status": "unknown",
+                    "verification_context": "imported_collector_claim" if not trusted_runtime else "certificate_parsing",
+                    "confidence": "unknown",
+                    "pqc_public_key_signal": None,
+                    "certificate_asset_id": None,
+                    "connected_address": None,
+                    "raw_banner": None,
+                    "rules_version": None,
+                    "source_schema_version": LOCAL_CERTS_SCHEMA_VERSION,
+                    "evidence_summary": {
+                        "kind": "entry_outcome",
+                        "entry_id": entry["entry_id"],
+                        "outcome": outcome,
+                    },
+                    "limitations": [f"Entry outcome recorded as {outcome}; no certificate evidence emitted."],
+                }
+                err_obs_id = deterministic_id("observation", err_obs_core)
+                batch.add_observation(err_obs_id, {"observation_id": err_obs_id, **err_obs_core})
+                self._add_relationship(batch, err_obs_id, "observed_by", src_id, err_obs_id)
+
+        return summary_obs_id
+
     def _ingest_ssh(
         self,
         batch: _StagingBatch,
@@ -1972,6 +2477,10 @@ def verify_referential_integrity(inventory: dict[str, Any]) -> None:
         elif ttype not in {"asset", "capability", "observation"}:
             raise DiscoveryError("Referential integrity error: invalid finding target_type.")
 
+    contains_edge_counts: dict[str, int] = {
+        oid: 0 for oid, o in obs_by_id.items() if o.get("collector") == "local_certificates"
+    }
+
     for rel in inventory["relationships"]:
         obs_id = rel["observation_id"]
         if obs_id not in obs_by_id:
@@ -1982,6 +2491,23 @@ def verify_referential_integrity(inventory: dict[str, Any]) -> None:
 
         if relation == "observed_by":
             ok = fid == obs_id and tid == obs["source_id"]
+        elif relation == "contains_public_certificate":
+            src = sources_by_id.get(obs["source_id"])
+            ctx = rel.get("context") or {}
+            ok = (
+                src is not None
+                and src.get("source_type") == "local_certificate_directory"
+                and fid == obs["source_id"]
+                and tid in assets_by_id
+                and assets_by_id[tid].get("asset_type") == "certificate"
+                and obs.get("collector") == "local_certificates"
+                and obs.get("certificate_asset_id") == tid
+                and ctx.get("usage_role") == "public_certificate_metadata"
+                and ctx.get("verification_status") == obs.get("verification_status")
+                and ctx.get("verification_context") == obs.get("verification_context")
+            )
+            if ok:
+                contains_edge_counts[obs_id] += 1
         elif relation in {"presents_certificate", "validates_chain_member"}:
             ok = (
                 fid == obs["source_id"]
@@ -2014,6 +2540,31 @@ def verify_referential_integrity(inventory: dict[str, Any]) -> None:
 
         if not ok:
             raise DiscoveryError("Referential integrity error: relationship provenance mismatch.")
+
+    # Determine whether a local_certificates observation is a successful
+    # certificate occurrence independently of certificate_asset_id so removing
+    # BOTH the binding and its edge is always rejected on local & shareable graphs.
+    for obs_id, count in contains_edge_counts.items():
+        obs = obs_by_id[obs_id]
+        is_occurrence = (
+            obs.get("observation_completeness") == "single_certificate"
+            and obs.get("status") == "observed"
+        )
+        asset_id = obs.get("certificate_asset_id")
+        if is_occurrence:
+            if (
+                asset_id not in assets_by_id
+                or assets_by_id[asset_id].get("asset_type") != "certificate"
+                or count != 1
+            ):
+                raise DiscoveryError(
+                    "Referential integrity error: successful local occurrence missing certificate binding or edge."
+                )
+        else:
+            if asset_id is not None or count != 0:
+                raise DiscoveryError(
+                    "Referential integrity error: non-occurrence local observation must not bind a certificate."
+                )
 
 
 def _allow_value(value: Any, allowed: frozenset[str], fallback: str | None) -> str | None:
@@ -2162,6 +2713,11 @@ def export_inventory(inventory: dict[str, Any], profile: str = "local") -> dict[
             "verification_context": _allow_value(obs.get("verification_context"), _VALID_VERIFICATION_CONTEXTS, "imported_collector_claim"),
             "confidence": _allow_value(obs.get("confidence"), _VALID_CONFIDENCES, "unknown"),
             "pqc_public_key_signal": _allow_value(obs.get("pqc_public_key_signal"), _VALID_PQC_SIGNALS, "unknown"),
+            "certificate_asset_id": (
+                id_map[obs["certificate_asset_id"]]
+                if obs.get("certificate_asset_id") in id_map
+                else None
+            ),
             "rules_version": _allow_value(obs.get("rules_version"), _VALID_RULES_VERSIONS, None),
             "source_schema_version": _allow_value(obs.get("source_schema_version"), SUPPORTED_INPUT_SCHEMAS, None),
             "limitations_count": len(obs.get("limitations") or []),
