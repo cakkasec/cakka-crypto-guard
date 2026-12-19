@@ -2,7 +2,7 @@
 
 An open-source, local-first cryptographic asset discovery toolkit from Cakka Security.
 
-**Status: v0.1.0-alpha.2 developer preview candidate (pending release verification).** Inventory public X.509 certificates, discover cryptographic metadata from explicitly authorised TLS and SSH endpoints, and combine local JSON snapshots into a unified inventory. Local directory discovery is available on Linux and macOS. This preview is intended for controlled evaluations and community feedback. It is not a comprehensive cryptographic audit, a compliance attestation, a validated CBOM generator or an assessment of an organisation's overall quantum readiness.
+**Version: v0.1.0-alpha.2 developer preview.** Inventory public X.509 certificates, discover cryptographic metadata from explicitly authorised TLS and SSH endpoints, and combine local JSON snapshots into a unified inventory. Local directory discovery is available on Linux and macOS. This preview is intended for controlled evaluations and community feedback. It is not a comprehensive cryptographic audit, a compliance attestation, a validated CBOM generator or an assessment of an organisation's overall quantum readiness.
 
 ## Who it is for
 
@@ -10,12 +10,12 @@ IT and security teams, particularly resource-constrained organisations in Myanma
 
 ## Getting started
 
-The commands below install the alpha.2 candidate branch for controlled testing. The alpha.2 release tag will be created only after verification.
+Install the versioned developer preview from its GitHub release tag (available once the release is published).
 
 Requires Python 3.11–3.13. Installation may require network access to obtain the Python dependency. Scans are local except for explicitly authorised TLS or SSH connections; no vendor account is needed.
 
 ```bash
-git clone --branch fix/alpha2-launch-hardening https://github.com/cakkasec/cakka-crypto-guard.git
+git clone --branch v0.1.0-alpha.2 https://github.com/cakkasec/cakka-crypto-guard.git
 cd cakka-crypto-guard
 python -m venv .venv
 # macOS/Linux:

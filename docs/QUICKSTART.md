@@ -2,14 +2,14 @@
 
 The alpha is for controlled testing, not an assurance of security or compliance.
 
-## Install from the candidate branch
+## Install from the release tag
 
-The release tag is pending verification.
+The following commands apply once the versioned release tag is published.
 
 Install Python 3.11, 3.12 or 3.13 and Git. The installation can contact package repositories to obtain build tools and the cryptography dependency.
 
 ```bash
-git clone --branch fix/alpha2-launch-hardening https://github.com/cakkasec/cakka-crypto-guard.git
+git clone --branch v0.1.0-alpha.2 https://github.com/cakkasec/cakka-crypto-guard.git
 cd cakka-crypto-guard
 python -m venv .venv
 ```

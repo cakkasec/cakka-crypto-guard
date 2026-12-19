@@ -377,6 +377,31 @@ class InventoryTest(unittest.TestCase):
         self.assertNotIn(FP_B, json.dumps(redacted))
         verify_referential_integrity(redacted)
 
+    def test_shareable_coverage_is_recomputed_not_copied(self):
+        b = InventoryBuilder(declared_scope="Synthetic scope")
+        b.add_record(sample_tls_record())
+        original = b.build()
+        tampered = copy.deepcopy(original)
+        cov = tampered["coverage_summary"]
+        cov["observations_by_status"] = {
+            "observed": "SYNTHETIC-COVERAGE-SENTINEL",
+            "partial": {"secret": "SYNTHETIC-COVERAGE-SENTINEL"},
+        }
+        cov["sources_assessed"] = "SYNTHETIC-COVERAGE-SENTINEL"
+        cov["partial_observations"] = ["SYNTHETIC-COVERAGE-SENTINEL"]
+        cov["failed_observations"] = "SYNTHETIC-COVERAGE-SENTINEL"
+        cov["known_limitations"] = ["SYNTHETIC-COVERAGE-SENTINEL"]
+        cov["scope_completion_status"] = "incomplete"
+        result = export_inventory(tampered, profile="shareable")
+        result_cov = result["coverage_summary"]
+        self.assertNotIn("SYNTHETIC-COVERAGE-SENTINEL", json.dumps(result))
+        for field in ("observations_by_status", "sources_assessed",
+                      "partial_observations", "failed_observations",
+                      "scope_completion_status"):
+            self.assertEqual(result_cov[field], original["coverage_summary"][field])
+        self.assertIsNone(result_cov["declared_scope"])
+        self.assertFalse(result_cov["organisation_inventory_complete"])
+
     def test_imported_claim_confidence_and_defensive_copy(self):
         record = sample_ssh_record()
         b = InventoryBuilder()

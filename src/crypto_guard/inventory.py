@@ -478,6 +478,8 @@ def _check_depth_and_values(obj: Any, depth: int = 0) -> None:
             raise DiscoveryError("JSON array size exceeded safety limit.")
         for item in obj:
             _check_depth_and_values(item, depth + 1)
+    elif obj is not None and not isinstance(obj, (bool, int)):
+        raise DiscoveryError("Unsupported JSON value type.")
 
 
 def _require_keys(obj: dict[str, Any], allowed: frozenset[str], label: str) -> None:
@@ -2912,22 +2914,35 @@ def _export_inventory(inventory: dict[str, Any], profile: str = "local") -> dict
             rec["context"] = safe_ctx
         out_rels.append(rec)
 
+    # Coverage is calculated from the exported graph, never copied from
+    # caller-controlled counters or completion labels.
+    counts = {"observed": 0, "partial": 0, "error": 0}
+    for obs in out_obs:
+        counts[obs["status"]] += 1
     cov = inventory["coverage_summary"]
+    scope = cov.get("declared_scope")
+    if scope is not None and (not isinstance(scope, str) or len(scope) > 1024):
+        raise DiscoveryError("Invalid declared scope.")
+    if counts["partial"] or counts["error"]:
+        scope_status = "incomplete"
+    elif scope is None:
+        scope_status = "not_declared"
+    elif out_obs:
+        scope_status = "all_supplied_records_observed"
+    else:
+        scope_status = "incomplete"
+    limitations = set()
+    for obs in inventory["observations"]:
+        limitations.update(_require_str_list(obs.get("limitations") or [], "observation.limitations"))
     out_cov = {
         "declared_scope": None,
-        "observations_by_status": {
-            k: v for k, v in cov["observations_by_status"].items() if k in {"observed", "partial", "error"}
-        },
-        "sources_assessed": cov["sources_assessed"],
-        "partial_observations": cov["partial_observations"],
-        "failed_observations": cov["failed_observations"],
+        "observations_by_status": counts,
+        "sources_assessed": len(out_sources),
+        "partial_observations": counts["partial"],
+        "failed_observations": counts["error"],
         "known_limitations": [],
-        "known_limitations_count": len(cov.get("known_limitations") or []),
-        "scope_completion_status": _allow_value(
-            cov.get("scope_completion_status"),
-            frozenset({"not_declared", "incomplete", "all_supplied_records_observed"}),
-            "incomplete",
-        ),
+        "known_limitations_count": len(limitations),
+        "scope_completion_status": scope_status,
         "organisation_inventory_complete": False,
         "security_conclusion": "not_assessed_no_findings_does_not_imply_security_or_compliance",
     }

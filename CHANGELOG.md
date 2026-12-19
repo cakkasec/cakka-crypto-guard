@@ -1,15 +1,15 @@
 # Release notes
 
-## v0.1.0-alpha.2 (candidate; not yet released)
+## v0.1.0-alpha.2
 
-- Shareable exports use randomly ordered identifiers across every collection and omit ports, exact times and certificate validity dates.
+- Shareable exports use randomly ordered identifiers across every collection and omit ports, exact times and certificate validity dates. Coverage counters are recalculated from the exported graph.
 - Basic TLS refuses configured key logging and uses a shared cooperative deadline and four address attempts.
 - Imported findings and observations carry imported-claim confidence; SSH classifications are recomputed from advertised lists.
 - Additional schema, graph and defensive-copy checks; failed extended TLS probes cannot mint positive graph evidence.
 - Python support is bounded to 3.11–3.13; cryptography is bounded to the 50.x series. Dependencies are not fully locked.
 - CI uses commit-pinned actions with read-only repository permissions.
 
-Release commit, test counts and CI results must be recorded after the release commit is verified.
+See the corresponding GitHub release notes for the full release commit SHA and verified test and CI results.
 
 ## v0.1.0-alpha.1
 
