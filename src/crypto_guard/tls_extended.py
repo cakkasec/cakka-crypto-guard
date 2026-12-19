@@ -508,7 +508,20 @@ def inspect_tls_extended(
                     ))
                     continue
                 try:
-                    ctx, _, _ = _new_verified_context(_context_factory)
+                    ctx, fresh_min, fresh_max = _new_verified_context(_context_factory)
+                except (ValueError, ssl.SSLError, OSError):
+                    probes.append(_skipped_probe(
+                        pid, "protocol_version", ver, None, "unavailable_in_local_runtime",
+                        f"Protocol {ver} is not available under the local runtime security policy.", peer_ip,
+                    ))
+                    continue
+                if tls_ver < fresh_min or tls_ver > fresh_max:
+                    probes.append(_skipped_probe(
+                        pid, "protocol_version", ver, None, "not_probed_policy",
+                        f"Protocol {ver} is excluded by the fresh TLS context policy bounds.", peer_ip,
+                    ))
+                    continue
+                try:
                     ctx.minimum_version = tls_ver
                     ctx.maximum_version = tls_ver
                 except (ValueError, ssl.SSLError, OSError):
@@ -538,10 +551,12 @@ def inspect_tls_extended(
             tls12_allowed = policy_min <= ssl.TLSVersion.TLSv1_2 <= policy_max
             for cipher_name in PROBED_TLS12_CIPHERS:
                 pid = f"cipher:TLSv1.2:{cipher_name}"
-                if not tls12_allowed or (permitted_ciphers and cipher_name not in permitted_ciphers):
+                # Fail closed on empty or unavailable cipher allowlists (never treat empty as unrestricted).
+                if not tls12_allowed or not permitted_ciphers or cipher_name not in permitted_ciphers:
                     probes.append(_skipped_probe(
                         pid, "tls12_cipher", "TLSv1.2", cipher_name, "not_probed_policy",
-                        f"Cipher {cipher_name} (TLSv1.2) is excluded by local TLS policy.", peer_ip,
+                        f"Cipher {cipher_name} (TLSv1.2) is excluded by local TLS policy or allowlist is unavailable.",
+                        peer_ip,
                     ))
                     continue
                 if len(probes) >= MAX_TOTAL_PROBES or tcp_attempts >= MAX_TOTAL_CONNECT_ATTEMPTS:
@@ -557,7 +572,26 @@ def inspect_tls_extended(
                     ))
                     continue
                 try:
-                    ctx, _, _ = _new_verified_context(_context_factory)
+                    ctx, fresh_min, fresh_max = _new_verified_context(_context_factory)
+                except (ValueError, ssl.SSLError, OSError):
+                    probes.append(_skipped_probe(
+                        pid, "tls12_cipher", "TLSv1.2", cipher_name, "unavailable_in_local_runtime",
+                        f"Cipher {cipher_name} is unavailable under local OpenSSL policy.", peer_ip,
+                    ))
+                    continue
+                fresh_permitted = _permitted_tls12_ciphers(ctx)
+                if (
+                    not (fresh_min <= ssl.TLSVersion.TLSv1_2 <= fresh_max)
+                    or not fresh_permitted
+                    or cipher_name not in fresh_permitted
+                ):
+                    probes.append(_skipped_probe(
+                        pid, "tls12_cipher", "TLSv1.2", cipher_name, "not_probed_policy",
+                        f"Cipher {cipher_name} (TLSv1.2) is excluded by the fresh TLS context policy.",
+                        peer_ip,
+                    ))
+                    continue
+                try:
                     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
                     ctx.maximum_version = ssl.TLSVersion.TLSv1_2
                     ctx.set_ciphers(cipher_name)

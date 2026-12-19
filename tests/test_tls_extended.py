@@ -625,6 +625,178 @@ class TLSExtendedTest(unittest.TestCase):
             with self.assertRaises(DiscoveryError):
                 InventoryBuilder().add_record(bad)
 
+    def test_fresh_context_policy_change_and_empty_cipher_allowlist(self):
+        fake_addrs = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.51.100.1", 443))]
+
+        def fake_hs(**kwargs):
+            return {
+                "probe_id": kwargs["probe_id"],
+                "probe_kind": kwargs["probe_kind"],
+                "requested": {"protocol_version": kwargs["requested_version"], "cipher_suite": kwargs["requested_cipher"]},
+                "negotiated": {"protocol_version": "TLSv1.3", "cipher_suite": "TLS_AES_256_GCM_SHA384", "reported_cipher_secret_bits": 256, "key_exchange_group": "unknown_not_exposed_by_runtime"},
+                "outcome": "supported_verified",
+                "status": "observed",
+                "observation_completeness": "leaf_and_negotiated_tls",
+                "observed_at": "2026-12-19T12:00:00+00:00",
+                "connected_address": "198.51.100.1",
+                "peer_validation": "verified_by_runtime",
+                "certificate": None,
+                "chain_status": "chain_unavailable_on_runtime",
+                "chain_certificates": [],
+                "pqc_key_establishment_signal": "unknown",
+                "limitations": [],
+                "findings": [],
+            }
+
+        # Case A: baseline allows TLS 1.2+1.3, subsequent fresh contexts restrict to TLS 1.3 only.
+        calls = {"n": 0}
+        def tightening_version_ctx():
+            ctx = ssl.create_default_context()
+            calls["n"] += 1
+            if calls["n"] == 1:
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+            else:
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+                ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+            return ctx
+
+        with (
+            patch("crypto_guard.tls_extended.socket.getaddrinfo", return_value=fake_addrs),
+            patch("crypto_guard.tls_extended._single_tls_handshake", side_effect=fake_hs) as mock_hs,
+        ):
+            res = inspect_tls_extended(
+                "app.example.invalid", 443, probe_versions=True, probe_ciphers=True,
+                _context_factory=tightening_version_ctx,
+            )
+        by_id = {p["probe_id"]: p for p in res["probes"]}
+        self.assertEqual(mock_hs.call_count, 2)  # baseline + TLSv1.3 only
+        self.assertEqual(by_id["version:TLSv1.2"]["outcome"], "not_probed_policy")
+        for p in res["probes"]:
+            if p["probe_kind"] == "tls12_cipher":
+                self.assertEqual(p["outcome"], "not_probed_policy")
+
+        # Case B: empty/unavailable cipher allowlist on baseline fails closed (never unrestricted).
+        with (
+            patch("crypto_guard.tls_extended.socket.getaddrinfo", return_value=fake_addrs),
+            patch("crypto_guard.tls_extended._single_tls_handshake", side_effect=fake_hs) as mock_hs,
+            patch("crypto_guard.tls_extended._permitted_tls12_ciphers", return_value=set()),
+        ):
+            res_empty = inspect_tls_extended(
+                "app.example.invalid", 443, probe_versions=False, probe_ciphers=True,
+            )
+        self.assertEqual(mock_hs.call_count, 1)  # baseline only
+        for p in res_empty["probes"]:
+            if p["probe_kind"] == "tls12_cipher":
+                self.assertEqual(p["outcome"], "not_probed_policy")
+
+        # Case C: fresh context drops cipher allowlist after baseline allowed it.
+        cipher_calls = {"n": 0}
+        def tightening_ciphers(_ctx):
+            cipher_calls["n"] += 1
+            return {"ECDHE-RSA-AES128-GCM-SHA256"} if cipher_calls["n"] == 1 else set()
+
+        with (
+            patch("crypto_guard.tls_extended.socket.getaddrinfo", return_value=fake_addrs),
+            patch("crypto_guard.tls_extended._single_tls_handshake", side_effect=fake_hs) as mock_hs,
+            patch("crypto_guard.tls_extended._permitted_tls12_ciphers", side_effect=tightening_ciphers),
+        ):
+            res_fresh = inspect_tls_extended(
+                "app.example.invalid", 443, probe_versions=False, probe_ciphers=True,
+            )
+        self.assertEqual(mock_hs.call_count, 1)  # baseline only
+        for p in res_fresh["probes"]:
+            if p["probe_kind"] == "tls12_cipher":
+                self.assertEqual(p["outcome"], "not_probed_policy")
+
+    def test_outcome_consistency_and_unknown_kex_pqc_enforced(self):
+        cert_a, _ = _synthetic_cert_and_key()
+        from crypto_guard.core import certificate_inventory
+        now = datetime.now(timezone.utc).isoformat()
+        ca = certificate_inventory(cert_a)["certificate"]
+
+        def make_rec(probe_override):
+            probe = {
+                "probe_id": "version:TLSv1.3",
+                "probe_kind": "protocol_version",
+                "requested": {"protocol_version": "TLSv1.3", "cipher_suite": None},
+                "negotiated": None,
+                "outcome": "handshake_failed",
+                "status": "partial",
+                "observation_completeness": "incomplete",
+                "observed_at": now,
+                "connected_address": "198.51.100.1",
+                "peer_validation": "unverified",
+                "certificate": None,
+                "chain_status": "unavailable",
+                "chain_certificates": [],
+                "pqc_key_establishment_signal": "unknown",
+                "limitations": [],
+                "findings": [],
+            }
+            probe.update(probe_override)
+            return {
+                "schema_version": TLS_EXTENDED_SCHEMA_VERSION,
+                "tool_version": "0.1.0.dev0",
+                "rules_version": "2026.12.1",
+                "observed_at": now,
+                "source": {"type": "tls_endpoint", "host": "a.invalid", "port": 443, "connected_address": "198.51.100.1"},
+                "status": "partial",
+                "observation_completeness": "incomplete",
+                "authenticated": False,
+                "probes": [
+                    {
+                        "probe_id": "baseline",
+                        "probe_kind": "baseline",
+                        "requested": {"protocol_version": None, "cipher_suite": None},
+                        "negotiated": {"protocol_version": "TLSv1.2", "cipher_suite": "ECDHE-RSA-AES128-GCM-SHA256", "reported_cipher_secret_bits": 128, "key_exchange_group": "unknown_not_exposed_by_runtime"},
+                        "outcome": "supported_verified",
+                        "status": "observed",
+                        "observation_completeness": "leaf_and_negotiated_tls",
+                        "observed_at": now,
+                        "connected_address": "198.51.100.1",
+                        "peer_validation": "verified_by_runtime",
+                        "certificate": ca,
+                        "chain_status": "chain_unavailable_on_runtime",
+                        "chain_certificates": [],
+                        "pqc_key_establishment_signal": "unknown",
+                        "limitations": [],
+                        "findings": [],
+                    },
+                    probe,
+                ],
+                "findings": [],
+            }
+
+        # Legitimate partial handshake_failed is accepted.
+        b_ok = InventoryBuilder()
+        b_ok.add_record(make_rec({}))
+        self.assertEqual(len(b_ok.build()["observations"]), 2)
+
+        # Reject handshake_failed / timed_out claiming observed or complete coverage.
+        bad_cases = [
+            {"outcome": "handshake_failed", "status": "observed", "observation_completeness": "incomplete"},
+            {"outcome": "handshake_failed", "status": "partial", "observation_completeness": "leaf_and_negotiated_tls"},
+            {"outcome": "timed_out", "status": "observed", "observation_completeness": "incomplete"},
+            {"outcome": "timed_out", "status": "partial", "observation_completeness": "leaf_and_negotiated_tls"},
+            # Reject unsupported pqc_key_establishment_signal
+            {"pqc_key_establishment_signal": "hybrid_pqc"},
+            # Reject unsupported key_exchange_group
+            {
+                "negotiated": {
+                    "protocol_version": "TLSv1.3",
+                    "cipher_suite": "TLS_AES_256_GCM_SHA384",
+                    "reported_cipher_secret_bits": 256,
+                    "key_exchange_group": "X25519MLKEM768",
+                }
+            },
+        ]
+        for override in bad_cases:
+            b = InventoryBuilder()
+            with self.assertRaises(DiscoveryError):
+                b.add_record(make_rec(override))
+            self.assertEqual(len(b.observations), 0)  # atomic rollback preserved
+
 
 if __name__ == "__main__":
     unittest.main()

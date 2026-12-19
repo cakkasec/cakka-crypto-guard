@@ -660,7 +660,9 @@ def _validate_tls_extended_record(record: dict[str, Any]) -> dict[str, Any]:
         paddr = _require_str(probe.get("connected_address"), "probe.connected_address", allow_none=True)
         peer_val = _require_str(probe.get("peer_validation"), "probe.peer_validation", allow_none=True)
         chain_status = _require_str(probe.get("chain_status"), "probe.chain_status", allow_none=True)
-        _require_str(probe.get("pqc_key_establishment_signal"), "probe.pqc_key_establishment_signal", allow_none=True)
+        pqc_ke = _require_str(probe.get("pqc_key_establishment_signal"), "probe.pqc_key_establishment_signal", allow_none=True)
+        if pqc_ke is not None and pqc_ke != "unknown":
+            raise DiscoveryError("0.2-tls-extended requires pqc_key_establishment_signal to remain unknown.")
         _require_str_list(probe.get("limitations"), "probe.limitations", allow_none=True)
 
         if idx == 0:
@@ -702,9 +704,11 @@ def _validate_tls_extended_record(record: dict[str, Any]) -> dict[str, Any]:
             sbits = _require_int(neg.get("reported_cipher_secret_bits"), "probe.negotiated.reported_cipher_secret_bits", allow_none=True)
             if sbits is not None and not 1 <= sbits <= MAX_CIPHER_SECRET_BITS:
                 raise DiscoveryError("Impossible reported_cipher_secret_bits value.")
-            _require_str(neg.get("key_exchange_group"), "probe.negotiated.key_exchange_group", allow_none=True)
+            kex_grp = _require_str(neg.get("key_exchange_group"), "probe.negotiated.key_exchange_group", allow_none=True)
+            if kex_grp is not None and kex_grp != "unknown_not_exposed_by_runtime":
+                raise DiscoveryError("0.2-tls-extended requires key_exchange_group to remain unknown_not_exposed_by_runtime.")
 
-        # Outcome / status / completeness / verification consistency.
+        # Outcome / status / completeness / verification consistency (all 7 outcomes).
         if outcome == "supported_verified":
             if pstatus != "observed" or pcomp != "leaf_and_negotiated_tls" or peer_val != "verified_by_runtime":
                 raise DiscoveryError("supported_verified probe has contradictory status, completeness, or peer_validation.")
@@ -718,6 +722,9 @@ def _validate_tls_extended_record(record: dict[str, Any]) -> dict[str, Any]:
         elif outcome == "verification_failed":
             if pstatus != "error" or pcomp != "failed" or peer_val != "failed":
                 raise DiscoveryError("verification_failed probe has contradictory status or peer_validation.")
+        elif outcome in {"handshake_failed", "timed_out"}:
+            if pstatus not in {"partial", "error"} or pcomp not in {"incomplete", "failed"}:
+                raise DiscoveryError(f"{outcome} probe cannot claim observed status or complete coverage.")
         elif outcome in {"not_probed_policy", "not_attempted_budget", "unavailable_in_local_runtime"}:
             if pstatus != "partial" or pcomp != "incomplete":
                 raise DiscoveryError("Skipped probe must be partial/incomplete.")
