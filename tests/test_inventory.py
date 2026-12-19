@@ -15,6 +15,7 @@ from crypto_guard.inventory import (
     INVENTORY_SCHEMA_VERSION,
     MAX_JSON_DEPTH,
     MAX_SNAPSHOT_BYTES,
+    _TRUSTED_RUNTIME_TOKEN,
     InventoryBuilder,
     _put_unique,
     export_inventory,
@@ -203,16 +204,14 @@ def sample_ssh_record(
 class InventoryTest(unittest.TestCase):
     def test_1_same_cert_file_and_tls_deduplicates_with_separate_evidence(self):
         b = InventoryBuilder()
-        b.add_record(sample_cert_record())
-        b.add_record(sample_tls_record())
+        b._add_trusted_runtime_record(sample_cert_record(), _TRUSTED_RUNTIME_TOKEN)
+        b._add_trusted_runtime_record(sample_tls_record(), _TRUSTED_RUNTIME_TOKEN)
         inv = b.build()
 
         self.assertEqual(inv["schema_version"], INVENTORY_SCHEMA_VERSION)
         self.assertEqual(inv["cbom_compliance_status"], "not_validated")
         certs = [a for a in inv["assets"] if a["asset_type"] == "certificate"]
         self.assertEqual(len(certs), 1)
-        # Intrinsic certificate asset uses full 64-hex SHA-256 fingerprint as ID
-        # and excludes contextual/policy fields.
         self.assertEqual(certs[0]["asset_id"], f"asset_cert:{FP_A}")
         self.assertNotIn("verification_status", certs[0])
         self.assertNotIn("observed_at", certs[0])
@@ -478,6 +477,106 @@ class InventoryTest(unittest.TestCase):
         bad_edge["relationships"][0]["from_id"] = bad_edge["assets"][0]["asset_id"]
         with self.assertRaises(DiscoveryError):
             verify_referential_integrity(bad_edge)
+
+        # Cross-source observed_by mismatch
+        b2 = InventoryBuilder()
+        b2.add_record(sample_cert_record(fp=FP_A))
+        b2.add_record(sample_tls_record(fp=FP_B))
+        inv2 = b2.build()
+        bad_obs_by = copy.deepcopy(inv2)
+        src_ids = [s["source_id"] for s in bad_obs_by["sources"]]
+        for rel in bad_obs_by["relationships"]:
+            if rel["relation"] == "observed_by":
+                rel["to_id"] = [s for s in src_ids if s != rel["to_id"]][0]
+                break
+        with self.assertRaises(DiscoveryError):
+            verify_referential_integrity(bad_obs_by)
+
+        # presents_certificate targeting protocol asset instead of certificate
+        bad_cert_type = copy.deepcopy(inv)
+        proto_id = [a["asset_id"] for a in bad_cert_type["assets"] if a["asset_type"] == "protocol"][0]
+        for rel in bad_cert_type["relationships"]:
+            if rel["relation"] == "presents_certificate":
+                rel["to_id"] = proto_id
+                break
+        with self.assertRaises(DiscoveryError):
+            verify_referential_integrity(bad_cert_type)
+
+    def test_shareable_export_value_allowlists_and_tls_cipher_secret(self):
+        sentinel = "SENTINEL-SECRET-TOKEN-99"
+        tls_rec = sample_tls_record(peer_validation=sentinel)
+        tls_rec["rules_version"] = sentinel
+        tls_rec["observation_completeness"] = sentinel
+        tls_rec["certificate"]["public_key_family"] = sentinel
+        tls_rec["certificate"]["signature_algorithm_oid"] = sentinel
+        tls_rec["certificate"]["signature_hash"] = sentinel
+        tls_rec["certificate"]["pqc_public_key_signal"] = sentinel
+        tls_rec["negotiated_tls"]["cipher_suite"] = "ECDHE-PRIVATE-CLIENT-SECRET"
+
+        b = InventoryBuilder()
+        b.add_record(tls_rec)
+        inv = b.build()
+        # Inject sentinel into relationship context as well.
+        inv["relationships"][-1]["context"]["usage_role"] = sentinel
+        inv["relationships"][-1]["context"]["verification_status"] = sentinel
+        inv["relationships"][-1]["context"]["verification_context"] = sentinel
+        inv["relationships"][-1]["context"]["pqc_public_key_signal"] = sentinel
+
+        redacted = export_inventory(inv, profile="shareable")
+        dumped = json.dumps(redacted)
+        self.assertNotIn(sentinel, dumped)
+        self.assertNotIn("ECDHE-PRIVATE-CLIENT-SECRET", dumped)
+        self.assertTrue(redacted["capabilities"][0]["name"].startswith("unknown-alg-"))
+        self.assertTrue(redacted["capabilities"][0]["name_redacted"])
+
+    def test_failed_cert_and_partial_tls_completeness_defaults(self):
+        failed_cert = {
+            "schema_version": "0.1-prototype",
+            "source": {"type": "public_certificate_file"},
+            "status": "error",
+            "observed_at": "2026-12-19T10:00:00+00:00",
+            "findings": [],
+        }
+        partial_tls = {
+            "schema_version": "0.1-prototype",
+            "source": {"type": "tls_endpoint", "host": "a.invalid", "port": 443},
+            "status": "partial",
+            "observed_at": "2026-12-19T10:01:00+00:00",
+            "findings": [],
+        }
+        b = InventoryBuilder()
+        b.add_record(failed_cert)
+        b.add_record(partial_tls)
+        inv = b.build()
+        self.assertEqual(inv["coverage_summary"]["failed_observations"], 1)
+        self.assertEqual(inv["coverage_summary"]["partial_observations"], 1)
+        self.assertEqual(inv["coverage_summary"]["scope_completion_status"], "incomplete")
+        by_type = {o["originating_collector"]: o["observation_completeness"] for o in inv["observations"]}
+        self.assertEqual(by_type["public_certificate_file"], "failed")
+        self.assertEqual(by_type["tls_endpoint"], "incomplete")
+
+    def test_direct_add_record_never_trusts_caller_verified_claims(self):
+        b = InventoryBuilder()
+        # Even passing ingestion_method="trusted_runtime" must NOT grant runtime verification.
+        b.add_record(sample_tls_record(peer_validation="verified_by_runtime"), ingestion_method="trusted_runtime")
+        inv = b.build()
+        obs = inv["observations"][0]
+        self.assertEqual(obs["verification_status"], "imported_claim_unverified")
+        self.assertEqual(obs["verification_context"], "imported_collector_claim")
+        self.assertFalse(obs["independently_verified"])
+        self.assertFalse(obs["authenticated"])
+        self.assertTrue(obs["reported_server_identity_verified"])
+        self.assertFalse(obs["reported_client_authenticated"])
+
+    def test_staging_limit_enforced_atomically(self):
+        from unittest.mock import patch
+        b = InventoryBuilder()
+        b.add_record(sample_cert_record(fp=FP_A))
+        before_count = len(b.assets)
+        with patch("crypto_guard.inventory.MAX_TOTAL_ASSETS", 1):
+            with self.assertRaises(DiscoveryError):
+                b.add_record(sample_cert_record(fp=FP_B))
+        self.assertEqual(len(b.assets), before_count)
 
     def test_legacy_error_record_and_cli_inventory(self):
         b = InventoryBuilder()

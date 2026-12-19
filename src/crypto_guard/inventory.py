@@ -42,18 +42,22 @@ MAX_CUMULATIVE_IMPORT_BYTES = 16 * 1024 * 1024  # 16 MiB total
 MAX_IMPORT_FILES = 100
 MAX_JSON_DEPTH = 16
 MAX_COLLECTION_ITEMS = 1024
+MAX_TOTAL_SOURCES = 10000
 MAX_TOTAL_ASSETS = 10000
 MAX_TOTAL_CAPABILITIES = 10000
 MAX_TOTAL_OBSERVATIONS = 10000
+MAX_TOTAL_FINDINGS = 10000
 MAX_TOTAL_RELATIONSHIPS = 50000
 MAX_KEY_BITS = 65536
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _ALGO_NAME_RE = re.compile(r"^[A-Za-z0-9._+@=-]+$")
 
-# Public recognised algorithm/extension allowlist used by 'shareable' export.
-# Any algorithm name NOT in this allowlist is replaced with a random export-local
-# pseudonym so vendor/org-specific names cannot leak identifying information.
+# Unexported sentinel required to mark a record as coming from an in-process
+# trusted collector execution path rather than caller-supplied data.
+_TRUSTED_RUNTIME_TOKEN = object()
+
+# Exact reviewed public algorithm/extension allowlists for 'shareable' export.
 _RECOGNISED_SSH_ALGORITHMS = frozenset(
     set(KEX_CLASSIFICATIONS.keys())
     | set(HOST_KEY_CLASSIFICATIONS.keys())
@@ -62,13 +66,114 @@ _RECOGNISED_SSH_ALGORITHMS = frozenset(
     | set(COMPRESSION_CLASSIFICATIONS.keys())
     | set(KNOWN_PROTOCOL_EXTENSIONS.keys())
 )
+_RECOGNISED_TLS_CIPHERS = frozenset({
+    # TLS 1.3 (RFC 8446)
+    "TLS_AES_256_GCM_SHA384",
+    "TLS_AES_128_GCM_SHA256",
+    "TLS_CHACHA20_POLY1305_SHA256",
+    "TLS_AES_128_CCM_SHA256",
+    "TLS_AES_128_CCM_8_SHA256",
+    # Common TLS 1.2 (OpenSSL naming returned by ssl.SSLSocket.cipher())
+    "ECDHE-RSA-AES128-GCM-SHA256",
+    "ECDHE-RSA-AES256-GCM-SHA384",
+    "ECDHE-ECDSA-AES128-GCM-SHA256",
+    "ECDHE-ECDSA-AES256-GCM-SHA384",
+    "ECDHE-RSA-CHACHA20-POLY1305",
+    "ECDHE-ECDSA-CHACHA20-POLY1305",
+    "DHE-RSA-AES128-GCM-SHA256",
+    "DHE-RSA-AES256-GCM-SHA384",
+    "ECDHE-RSA-AES128-SHA256",
+    "ECDHE-RSA-AES256-SHA384",
+    "ECDHE-ECDSA-AES128-SHA256",
+    "ECDHE-ECDSA-AES256-SHA384",
+    "ECDHE-RSA-AES128-SHA",
+    "ECDHE-RSA-AES256-SHA",
+    "ECDHE-ECDSA-AES128-SHA",
+    "ECDHE-ECDSA-AES256-SHA",
+    "AES128-GCM-SHA256",
+    "AES256-GCM-SHA384",
+    "AES128-SHA256",
+    "AES256-SHA256",
+    "AES128-SHA",
+    "AES256-SHA",
+})
+
 _RECOGNISED_TLS_VERSIONS = frozenset({"TLSv1.2", "TLSv1.3", "TLSv1.1", "TLSv1.0"})
 _RECOGNISED_SSH_VERSIONS = frozenset({"2.0", "1.99", "1.5"})
-_SAFE_TLS_CIPHER_RE = re.compile(
-    r"^(?:TLS_(?:AES_(?:128|256)_GCM_SHA(?:256|384)|CHACHA20_POLY1305_SHA256|AES_128_CCM(?:_8)?_SHA256)"
-    r"|(?:ECDHE|DHE|AES)(?:-[A-Z0-9]+){1,6})$"
-)
-
+_VALID_PUBLIC_KEY_FAMILIES = frozenset({"RSA", "EC", "DSA", "Ed25519", "Ed448", "unknown"})
+_VALID_SIGNATURE_OIDS = frozenset({
+    "1.2.840.113549.1.1.4",    # md5WithRSAEncryption
+    "1.2.840.113549.1.1.5",    # sha1WithRSAEncryption
+    "1.2.840.113549.1.1.10",   # rsassa-pss
+    "1.2.840.113549.1.1.11",   # sha256WithRSAEncryption
+    "1.2.840.113549.1.1.12",   # sha384WithRSAEncryption
+    "1.2.840.113549.1.1.13",   # sha512WithRSAEncryption
+    "1.2.840.113549.1.1.14",   # sha224WithRSAEncryption
+    "1.2.840.10045.4.1",       # ecdsa-with-SHA1
+    "1.2.840.10045.4.3.1",     # ecdsa-with-SHA224
+    "1.2.840.10045.4.3.2",     # ecdsa-with-SHA256
+    "1.2.840.10045.4.3.3",     # ecdsa-with-SHA384
+    "1.2.840.10045.4.3.4",     # ecdsa-with-SHA512
+    "1.3.101.112",             # id-Ed25519
+    "1.3.101.113",             # id-Ed448
+    "1.2.840.10040.4.3",       # id-dsa-with-sha1
+})
+_VALID_SIGNATURE_HASHES = frozenset({
+    "md5", "sha1", "sha224", "sha256", "sha384", "sha512", "sha3_256", "sha3_384", "sha3_512",
+})
+_VALID_PQC_SIGNALS = frozenset({
+    "classical_quantum_vulnerable",
+    "hybrid_pqc",
+    "pqc",
+    "not_applicable",
+    "unknown",
+})
+_VALID_RULES_VERSIONS = frozenset({"2026.12.1", "2026.12.2"})
+_VALID_COMPLETENESS = frozenset({
+    "single_certificate",
+    "leaf_and_negotiated_tls",
+    "banner_and_kexinit",
+    "identification_only",
+    "failed",
+    "incomplete",
+})
+_COMPLETE_COMPLETENESS_VALUES = frozenset({
+    "single_certificate",
+    "leaf_and_negotiated_tls",
+    "banner_and_kexinit",
+})
+_VALID_REPORTED_PEER_VALIDATION = frozenset({"verified_by_runtime", "unverified", "failed"})
+_VALID_VERIFICATION_STATUSES = frozenset({
+    "verified_by_runtime",
+    "verified_negotiated",
+    "parsed_unverified",
+    "unverified_advertised",
+    "imported_claim_unverified",
+    "unknown",
+})
+_VALID_VERIFICATION_CONTEXTS = frozenset({
+    "certificate_parsing",
+    "certificate_trust_validation",
+    "tls_server_identity_verification",
+    "ssh_advertised_capabilities",
+    "imported_collector_claim",
+    "independent_verification",
+})
+_VALID_USAGE_ROLES = frozenset({
+    "public_certificate_metadata",
+    "tls_server_leaf_certificate",
+})
+_VALID_SOURCE_TYPES = frozenset({
+    "public_certificate_file",
+    "tls_endpoint",
+    "ssh_endpoint",
+    "unknown_legacy_error",
+})
+_VALID_COLLECTORS = frozenset({"certificate_file", "tls_verified", "ssh_stage1", "unknown_legacy_error"})
+_VALID_ORIGINATING_COLLECTORS = frozenset({
+    "public_certificate_file", "tls_endpoint", "ssh_endpoint", "legacy_cli_error",
+})
+_VALID_INGESTION_METHODS = frozenset({"direct_adapter", "offline_json_file", "trusted_runtime"})
 _VALID_CLASSIFICATIONS = frozenset({
     "recommended",
     "recommended_hybrid_pqc",
@@ -125,11 +230,12 @@ _VALID_REFERENCE_BASES = frozenset({
 })
 _VALID_SEVERITIES = frozenset({"high", "medium", "low", "info"})
 _VALID_CONFIDENCES = frozenset({"observed", "advertised", "inferred", "unknown"})
-_COMPLETE_COMPLETENESS_VALUES = frozenset({
-    "single_certificate",
-    "leaf_and_negotiated_tls",
-    "banner_and_kexinit",
+_VALID_CAP_KINDS = frozenset({"algorithm", "protocol_extension"})
+_VALID_CAP_ROLES = frozenset({
+    "key_exchange", "host_key_signature", "encryption", "mac", "compression", "cipher_suite", "extension_signal",
 })
+_VALID_DIRECTIONS = frozenset({"bidirectional", "client_to_server", "server_to_client", "unknown"})
+_VALID_CAP_STATES = frozenset({"advertised", "negotiated", "probed_supported", "unknown"})
 
 _TOP_LEVEL_KEYS = frozenset({
     "schema_version",
@@ -244,7 +350,6 @@ def _check_depth_and_values(obj: Any, depth: int = 0) -> None:
     if depth > MAX_JSON_DEPTH:
         raise DiscoveryError("JSON nesting depth exceeded safety limit.")
     if isinstance(obj, float):
-        # Catch exponent overflow such as 1e309 that bypasses parse_constant.
         if not math.isfinite(obj):
             raise DiscoveryError("Non-finite numeric value rejected.")
     elif isinstance(obj, dict):
@@ -398,7 +503,6 @@ def validate_snapshot_record(record: dict[str, Any]) -> dict[str, Any]:
         if source_type == "ssh_endpoint":
             _require_str(source.get("connected_address"), "source.connected_address", allow_none=True)
 
-    # Reject contradictory source-specific sections.
     if source_type == "public_certificate_file":
         if record.get("negotiated_tls") is not None or record.get("ssh") is not None:
             raise DiscoveryError("Unexpected TLS/SSH fields on certificate file record.")
@@ -409,7 +513,6 @@ def validate_snapshot_record(record: dict[str, Any]) -> dict[str, Any]:
         if record.get("certificate") is not None or record.get("negotiated_tls") is not None:
             raise DiscoveryError("Unexpected certificate/TLS fields on SSH endpoint record.")
 
-    # Validate certificate section.
     cert = record.get("certificate")
     if cert is not None:
         if not isinstance(cert, dict):
@@ -428,7 +531,6 @@ def validate_snapshot_record(record: dict[str, Any]) -> dict[str, Any]:
         _require_str(cert.get("signature_hash"), "certificate.signature_hash", allow_none=True)
         _require_str(cert.get("pqc_public_key_signal"), "certificate.pqc_public_key_signal", allow_none=True)
 
-    # Validate TLS section.
     tls = record.get("negotiated_tls")
     if tls is not None:
         if not isinstance(tls, dict):
@@ -438,7 +540,6 @@ def validate_snapshot_record(record: dict[str, Any]) -> dict[str, Any]:
         _require_str(tls.get("cipher_suite"), "negotiated_tls.cipher_suite", allow_none=True)
         _require_str(tls.get("peer_validation"), "negotiated_tls.peer_validation", allow_none=True)
 
-    # Validate SSH section.
     ssh = record.get("ssh")
     if ssh is not None:
         if not isinstance(ssh, dict):
@@ -452,7 +553,6 @@ def validate_snapshot_record(record: dict[str, Any]) -> dict[str, Any]:
         _require_str_list(ssh.get("languages_client_to_server"), "ssh.languages_client_to_server", allow_none=True)
         _require_str_list(ssh.get("languages_server_to_client"), "ssh.languages_server_to_client", allow_none=True)
         _require_str(ssh.get("host_key_sizes"), "ssh.host_key_sizes", allow_none=True)
-        # Stage 1 invariant: negotiated_algorithms and verified_host_keys MUST be null.
         if ssh.get("negotiated_algorithms") is not None:
             raise DiscoveryError("SSH Stage 1 negotiated_algorithms must be null.")
         if ssh.get("verified_host_keys") is not None:
@@ -483,7 +583,6 @@ def validate_snapshot_record(record: dict[str, Any]) -> dict[str, Any]:
                 _require_str(ext.get("purpose"), "protocol_extension.purpose", allow_none=True)
                 _require_str(ext.get("reference"), "protocol_extension.reference", allow_none=True)
 
-    # Semantic completeness requirements for status == "observed".
     if status == "observed":
         if source_type == "public_certificate_file" and cert is None:
             raise DiscoveryError("Observed certificate file record must include certificate metadata.")
@@ -494,7 +593,6 @@ def validate_snapshot_record(record: dict[str, Any]) -> dict[str, Any]:
             if ssh is None or ssh.get("advertised_algorithms") is None:
                 raise DiscoveryError("Observed SSH Stage 1 record must include advertised_algorithms evidence.")
 
-    # Validate assessment section.
     assessment = record.get("assessment")
     if assessment is not None:
         if not isinstance(assessment, dict):
@@ -566,6 +664,14 @@ def _put_unique(registry: dict[str, dict[str, Any]], key: str, value: dict[str, 
     return key
 
 
+def _default_completeness(status: str, observed_default: str) -> str:
+    if status == "error":
+        return "failed"
+    if status == "partial":
+        return "incomplete"
+    return observed_default
+
+
 def _ssh_algo_classification_lookup(assessment: dict[str, Any] | None) -> dict[str, dict[str, str]]:
     lookup: dict[str, dict[str, str]] = {}
     if not assessment:
@@ -583,7 +689,7 @@ def _ssh_algo_classification_lookup(assessment: dict[str, Any] | None) -> dict[s
 
 
 class _StagingBatch:
-    """Atomic staging buffer so rejected records never partially mutate inventory."""
+    """Atomic staging buffer enforcing aggregate limits BEFORE allocation."""
 
     def __init__(self, parent: InventoryBuilder) -> None:
         self.parent = parent
@@ -598,44 +704,50 @@ class _StagingBatch:
         self,
         staged: dict[str, dict[str, Any]],
         existing_map: dict[str, dict[str, Any]],
+        limit: int,
         key: str,
         value: dict[str, Any],
         label: str,
     ) -> str:
-        # Check against both committed inventory and current staging batch.
         if key in existing_map:
             if canonical_json_bytes(existing_map[key]) != canonical_json_bytes(value):
                 raise DiscoveryError(f"Conflicting {label} metadata detected.")
             return key
-        return _put_unique(staged, key, value, label)
+        if key not in staged:
+            projected = len(existing_map) + len(staged) + 1
+            if projected > limit:
+                raise DiscoveryError(f"Aggregate {label} count exceeded safety limit.")
+            staged[key] = value
+            return key
+        if canonical_json_bytes(staged[key]) != canonical_json_bytes(value):
+            raise DiscoveryError(f"Conflicting {label} metadata detected.")
+        return key
 
     def add_source(self, src_id: str, rec: dict[str, Any]) -> str:
-        return self._stage_unique(self.sources, self.parent.sources, src_id, rec, "source")
+        return self._stage_unique(self.sources, self.parent.sources, MAX_TOTAL_SOURCES, src_id, rec, "source")
 
     def add_asset(self, asset_id: str, rec: dict[str, Any]) -> str:
-        return self._stage_unique(self.assets, self.parent.assets, asset_id, rec, "asset")
+        return self._stage_unique(self.assets, self.parent.assets, MAX_TOTAL_ASSETS, asset_id, rec, "asset")
 
     def add_capability(self, cap_id: str, rec: dict[str, Any]) -> str:
-        return self._stage_unique(self.capabilities, self.parent.capabilities, cap_id, rec, "capability")
+        return self._stage_unique(
+            self.capabilities, self.parent.capabilities, MAX_TOTAL_CAPABILITIES, cap_id, rec, "capability"
+        )
 
     def add_observation(self, obs_id: str, rec: dict[str, Any]) -> str:
-        return self._stage_unique(self.observations, self.parent.observations, obs_id, rec, "observation")
+        return self._stage_unique(
+            self.observations, self.parent.observations, MAX_TOTAL_OBSERVATIONS, obs_id, rec, "observation"
+        )
 
     def add_finding(self, fnd_id: str, rec: dict[str, Any]) -> str:
-        return self._stage_unique(self.findings, self.parent.findings, fnd_id, rec, "finding")
+        return self._stage_unique(self.findings, self.parent.findings, MAX_TOTAL_FINDINGS, fnd_id, rec, "finding")
 
     def add_relationship(self, rel_id: str, rec: dict[str, Any]) -> str:
-        return self._stage_unique(self.relationships, self.parent.relationships, rel_id, rec, "relationship")
+        return self._stage_unique(
+            self.relationships, self.parent.relationships, MAX_TOTAL_RELATIONSHIPS, rel_id, rec, "relationship"
+        )
 
     def commit(self) -> None:
-        if len(self.parent.assets) + len(set(self.assets) - set(self.parent.assets)) > MAX_TOTAL_ASSETS:
-            raise DiscoveryError("Aggregate asset count exceeded safety limit.")
-        if len(self.parent.capabilities) + len(set(self.capabilities) - set(self.parent.capabilities)) > MAX_TOTAL_CAPABILITIES:
-            raise DiscoveryError("Aggregate capability count exceeded safety limit.")
-        if len(self.parent.observations) + len(set(self.observations) - set(self.parent.observations)) > MAX_TOTAL_OBSERVATIONS:
-            raise DiscoveryError("Aggregate observation count exceeded safety limit.")
-        if len(self.parent.relationships) + len(set(self.relationships) - set(self.parent.relationships)) > MAX_TOTAL_RELATIONSHIPS:
-            raise DiscoveryError("Aggregate relationship count exceeded safety limit.")
         self.parent.sources.update(self.sources)
         self.parent.assets.update(self.assets)
         self.parent.capabilities.update(self.capabilities)
@@ -677,9 +789,6 @@ class InventoryBuilder:
         return batch.add_relationship(rel_id, {"relationship_id": rel_id, **rel_core})
 
     def _add_certificate_asset(self, batch: _StagingBatch, cert_raw: dict[str, Any]) -> str:
-        # Primary certificate identity is the complete SHA-256 fingerprint.
-        # Policy-derived PQC assessments are stored on observations/relationships,
-        # NOT inside the intrinsic certificate asset identity.
         fp = cert_raw["fingerprint_sha256"]
         asset_id = f"asset_cert:{fp}"
         asset_core = {
@@ -692,7 +801,6 @@ class InventoryBuilder:
             "signature_algorithm_oid": cert_raw.get("signature_algorithm_oid"),
             "signature_hash": cert_raw.get("signature_hash"),
         }
-        # Reject contradictory intrinsic metadata associated with the same fingerprint.
         return batch.add_asset(asset_id, {"asset_id": asset_id, **asset_core})
 
     def _add_finding(
@@ -737,7 +845,6 @@ class InventoryBuilder:
         batch.add_finding(fnd_id, {"finding_id": fnd_id, **fnd_core})
         self._add_relationship(batch, fnd_id, "applies_to", target_id, observation_id)
 
-        # Deduplicate repeated evidence names to prevent excessive relationship links.
         ev_names = evidence if isinstance(evidence, list) else ([evidence] if isinstance(evidence, str) else [])
         seen_cap_ids: set[str] = set()
         for name in dict.fromkeys(ev_names):
@@ -752,7 +859,30 @@ class InventoryBuilder:
         record: dict[str, Any],
         ingestion_method: str = "direct_adapter",
     ) -> str:
-        """Validate, stage atomically, and ingest one collector record."""
+        """Validate, stage atomically, and ingest a caller-supplied record.
+
+        Caller-supplied records are ALWAYS treated as unverified collector claims
+        regardless of the supplied ingestion_method label.
+        """
+        safe_method = (
+            ingestion_method
+            if ingestion_method in {"direct_adapter", "offline_json_file"}
+            else "direct_adapter"
+        )
+        return self._add_record_internal(record, ingestion_method=safe_method, trusted_runtime=False)
+
+    def _add_trusted_runtime_record(self, record: dict[str, Any], _token: object) -> str:
+        """Internal trusted execution path for live in-process collectors only."""
+        if _token is not _TRUSTED_RUNTIME_TOKEN:
+            raise DiscoveryError("Untrusted runtime verification token.")
+        return self._add_record_internal(record, ingestion_method="trusted_runtime", trusted_runtime=True)
+
+    def _add_record_internal(
+        self,
+        record: dict[str, Any],
+        ingestion_method: str,
+        trusted_runtime: bool,
+    ) -> str:
         record = validate_snapshot_record(record)
         batch = _StagingBatch(self)
 
@@ -761,15 +891,14 @@ class InventoryBuilder:
         else:
             source_type = record["source"]["type"]
             if source_type == "public_certificate_file":
-                obs_id = self._ingest_certificate_file(batch, record, ingestion_method)
+                obs_id = self._ingest_certificate_file(batch, record, ingestion_method, trusted_runtime)
             elif source_type == "tls_endpoint":
-                obs_id = self._ingest_tls(batch, record, ingestion_method)
+                obs_id = self._ingest_tls(batch, record, ingestion_method, trusted_runtime)
             elif source_type == "ssh_endpoint":
-                obs_id = self._ingest_ssh(batch, record, ingestion_method)
+                obs_id = self._ingest_ssh(batch, record, ingestion_method, trusted_runtime)
             else:
                 raise DiscoveryError("Unsupported source.type.")
 
-        # Commit ONLY if all validation & conflict checks succeeded.
         batch.commit()
         return obs_id
 
@@ -815,25 +944,33 @@ class InventoryBuilder:
         return obs_id
 
     def _ingest_certificate_file(
-        self, batch: _StagingBatch, record: dict[str, Any], ingestion_method: str
+        self,
+        batch: _StagingBatch,
+        record: dict[str, Any],
+        ingestion_method: str,
+        trusted_runtime: bool,
     ) -> str:
-        cert_raw = record["certificate"]
-        asset_id = self._add_certificate_asset(batch, cert_raw)
-
+        cert_raw = record.get("certificate")
+        status = record["status"]
+        completeness = record.get("observation_completeness") or _default_completeness(
+            status, "single_certificate"
+        )
         source_label = record["source"].get("source_label")
+        evidence_binding = cert_raw["fingerprint_sha256"] if cert_raw else f"{status}:{record.get('observed_at') or 'none'}"
         src_core: dict[str, Any] = {
             "source_type": "public_certificate_file",
             "host": None,
             "port": None,
             "source_label": source_label,
-            "anonymous_evidence_binding": None if source_label else cert_raw["fingerprint_sha256"],
+            "anonymous_evidence_binding": None if source_label else evidence_binding,
         }
         src_id = deterministic_id("source", src_core)
         batch.add_source(src_id, {"source_id": src_id, **src_core})
 
-        is_offline_import = ingestion_method == "offline_json_file"
-        ver_status = "imported_claim_unverified" if is_offline_import else "parsed_unverified"
-        ver_context = "imported_collector_claim" if is_offline_import else "certificate_parsing"
+        ver_status = "parsed_unverified" if (trusted_runtime and cert_raw) else (
+            "unknown" if cert_raw is None else "imported_claim_unverified"
+        )
+        ver_context = "certificate_parsing" if (trusted_runtime and cert_raw) else "imported_collector_claim"
 
         obs_core = {
             "source_id": src_id,
@@ -841,8 +978,8 @@ class InventoryBuilder:
             "originating_collector": "public_certificate_file",
             "ingestion_method": ingestion_method,
             "observed_at": record.get("observed_at"),
-            "status": record["status"],
-            "observation_completeness": record.get("observation_completeness") or "single_certificate",
+            "status": status,
+            "observation_completeness": completeness,
             "independently_verified": False,
             "authenticated": False,
             "reported_peer_validation": None,
@@ -850,40 +987,58 @@ class InventoryBuilder:
             "reported_client_authenticated": False,
             "verification_status": ver_status,
             "verification_context": ver_context,
-            "confidence": "observed",
-            "pqc_public_key_signal": cert_raw.get("pqc_public_key_signal", "unknown"),
+            "confidence": "observed" if cert_raw else "unknown",
+            "pqc_public_key_signal": cert_raw.get("pqc_public_key_signal", "unknown") if cert_raw else None,
             "connected_address": None,
             "raw_banner": None,
             "rules_version": record.get("rules_version"),
             "source_schema_version": record["schema_version"],
-            "evidence_summary": {"certificate_fingerprint_sha256": cert_raw["fingerprint_sha256"]},
+            "evidence_summary": {
+                "certificate_fingerprint_sha256": cert_raw["fingerprint_sha256"] if cert_raw else None,
+            },
             "limitations": list(
                 record.get("limitations")
-                or ["Single public certificate file parsed locally; no chain or trust validation performed."]
+                or (
+                    ["Single public certificate file parsed locally; no chain or trust validation performed."]
+                    if cert_raw
+                    else ["Certificate file observation lacked certificate metadata."]
+                )
             ),
         }
         obs_id = deterministic_id("observation", obs_core)
         batch.add_observation(obs_id, {"observation_id": obs_id, **obs_core})
         self._add_relationship(batch, obs_id, "observed_by", src_id, obs_id)
-        self._add_relationship(
-            batch,
-            src_id,
-            "presents_certificate",
-            asset_id,
-            obs_id,
-            context={
-                "usage_role": "public_certificate_metadata",
-                "verification_status": ver_status,
-                "verification_context": ver_context,
-                "pqc_public_key_signal": cert_raw.get("pqc_public_key_signal", "unknown"),
-            },
-        )
+
+        primary_target_type = "observation"
+        primary_target_id = obs_id
+        if cert_raw is not None:
+            asset_id = self._add_certificate_asset(batch, cert_raw)
+            self._add_relationship(
+                batch,
+                src_id,
+                "presents_certificate",
+                asset_id,
+                obs_id,
+                context={
+                    "usage_role": "public_certificate_metadata",
+                    "verification_status": ver_status,
+                    "verification_context": ver_context,
+                    "pqc_public_key_signal": cert_raw.get("pqc_public_key_signal", "unknown"),
+                },
+            )
+            primary_target_type = "asset"
+            primary_target_id = asset_id
+
         for finding in record.get("findings") or []:
-            self._add_finding(batch, finding, obs_id, "asset", asset_id, {}, ver_status)
+            self._add_finding(batch, finding, obs_id, primary_target_type, primary_target_id, {}, ver_status)
         return obs_id
 
     def _ingest_tls(
-        self, batch: _StagingBatch, record: dict[str, Any], ingestion_method: str
+        self,
+        batch: _StagingBatch,
+        record: dict[str, Any],
+        ingestion_method: str,
+        trusted_runtime: bool,
     ) -> str:
         source_raw = record["source"]
         src_core = {
@@ -897,24 +1052,24 @@ class InventoryBuilder:
 
         cert_raw = record.get("certificate")
         tls_raw = record.get("negotiated_tls") or {}
+        status = record["status"]
+        completeness = record.get("observation_completeness") or _default_completeness(
+            status, "leaf_and_negotiated_tls"
+        )
         reported_peer_validation = tls_raw.get("peer_validation")
         reported_server_verified = reported_peer_validation == "verified_by_runtime"
-        is_offline_import = ingestion_method == "offline_json_file"
 
-        # Offline JSON imports MUST NOT automatically receive independently
-        # verified or authenticated status.
-        if is_offline_import:
-            ver_status = "imported_claim_unverified"
-            ver_context = "imported_collector_claim"
-            authenticated = False
-        elif reported_server_verified:
+        # Only the internal trusted runtime execution path may record
+        # verified_by_runtime; caller-supplied dicts remain unverified claims.
+        if trusted_runtime and reported_server_verified:
             ver_status = "verified_by_runtime"
             ver_context = "tls_server_identity_verification"
-            authenticated = False  # TLS server identity verification != client auth
+        elif reported_peer_validation is not None or cert_raw is not None or tls_raw:
+            ver_status = "imported_claim_unverified"
+            ver_context = "imported_collector_claim"
         else:
             ver_status = "unknown"
             ver_context = "imported_collector_claim"
-            authenticated = False
 
         obs_core = {
             "source_id": src_id,
@@ -922,16 +1077,16 @@ class InventoryBuilder:
             "originating_collector": "tls_endpoint",
             "ingestion_method": ingestion_method,
             "observed_at": record.get("observed_at"),
-            "status": record["status"],
-            "observation_completeness": record.get("observation_completeness") or "leaf_and_negotiated_tls",
+            "status": status,
+            "observation_completeness": completeness,
             "independently_verified": False,
-            "authenticated": authenticated,
+            "authenticated": False,  # TLS server identity verification != client auth
             "reported_peer_validation": reported_peer_validation,
             "reported_server_identity_verified": reported_server_verified,
             "reported_client_authenticated": False,
             "verification_status": ver_status,
             "verification_context": ver_context,
-            "confidence": "observed",
+            "confidence": "observed" if status == "observed" else "unknown",
             "pqc_public_key_signal": cert_raw.get("pqc_public_key_signal", "unknown") if cert_raw else None,
             "connected_address": None,
             "raw_banner": None,
@@ -1000,9 +1155,7 @@ class InventoryBuilder:
 
         cap_ids_by_name: dict[str, list[str]] = {}
         if tls_raw.get("cipher_suite"):
-            cap_ver = "imported_claim_unverified" if is_offline_import else (
-                "verified_negotiated" if reported_server_verified else "unknown"
-            )
+            cap_ver = "verified_negotiated" if (trusted_runtime and reported_server_verified) else "imported_claim_unverified"
             cap_core = {
                 "kind": "algorithm",
                 "name": tls_raw["cipher_suite"],
@@ -1037,7 +1190,11 @@ class InventoryBuilder:
         return obs_id
 
     def _ingest_ssh(
-        self, batch: _StagingBatch, record: dict[str, Any], ingestion_method: str
+        self,
+        batch: _StagingBatch,
+        record: dict[str, Any],
+        ingestion_method: str,
+        trusted_runtime: bool,
     ) -> str:
         source_raw = record["source"]
         src_core = {
@@ -1054,9 +1211,12 @@ class InventoryBuilder:
         rules_version = record.get("rules_version") or assessment.get("rules_version")
         adv = ssh_raw.get("advertised_algorithms")
         exts = ssh_raw.get("protocol_extensions") or []
-        is_offline_import = ingestion_method == "offline_json_file"
-        ver_status = "imported_claim_unverified" if is_offline_import else "unverified_advertised"
-        ver_context = "imported_collector_claim" if is_offline_import else "ssh_advertised_capabilities"
+        status = record["status"]
+        completeness = record.get("observation_completeness") or (
+            "failed" if status == "error" else ("identification_only" if status == "partial" else "banner_and_kexinit")
+        )
+        ver_status = "unverified_advertised" if trusted_runtime else "imported_claim_unverified"
+        ver_context = "ssh_advertised_capabilities" if trusted_runtime else "imported_collector_claim"
 
         evidence_summary = {
             "protocol_version": ssh_raw.get("protocol_version"),
@@ -1071,8 +1231,8 @@ class InventoryBuilder:
             "originating_collector": "ssh_endpoint",
             "ingestion_method": ingestion_method,
             "observed_at": record.get("observed_at"),
-            "status": record["status"],
-            "observation_completeness": record.get("observation_completeness") or "identification_only",
+            "status": status,
+            "observation_completeness": completeness,
             "independently_verified": False,
             "authenticated": False,
             "reported_peer_validation": None,
@@ -1227,81 +1387,116 @@ class InventoryBuilder:
         return inventory
 
 
-def _check_unique_ids(items: list[dict[str, Any]], id_field: str, allowed_prefixes: tuple[str, ...]) -> set[str]:
-    ids: set[str] = set()
+def _index_unique(items: list[dict[str, Any]], id_field: str, allowed_prefixes: tuple[str, ...]) -> dict[str, dict[str, Any]]:
+    index: dict[str, dict[str, Any]] = {}
     for item in items:
         item_id = item.get(id_field)
         if not isinstance(item_id, str) or not any(item_id.startswith(p) for p in allowed_prefixes):
             raise DiscoveryError(f"Referential integrity error: invalid {id_field} prefix.")
-        if item_id in ids:
+        if item_id in index:
             raise DiscoveryError(f"Referential integrity error: duplicate {id_field}.")
-        ids.add(item_id)
-    return ids
+        index[item_id] = item
+    return index
 
 
 def verify_referential_integrity(inventory: dict[str, Any]) -> None:
-    """Verify ID uniqueness, prefix types, and edge consistency across all 6 collections."""
-    source_ids = _check_unique_ids(inventory["sources"], "source_id", ("source:",))
-    asset_ids = _check_unique_ids(inventory["assets"], "asset_id", ("asset_cert:", "asset_proto:"))
-    cap_ids = _check_unique_ids(inventory["capabilities"], "capability_id", ("capability:",))
-    obs_ids = _check_unique_ids(inventory["observations"], "observation_id", ("observation:",))
-    fnd_ids = _check_unique_ids(inventory["findings"], "finding_id", ("finding:",))
-    _check_unique_ids(inventory["relationships"], "relationship_id", ("relationship:",))
+    """Verify ID uniqueness, prefix types, provenance, and asset-type consistency."""
+    sources_by_id = _index_unique(inventory["sources"], "source_id", ("source:",))
+    assets_by_id = _index_unique(inventory["assets"], "asset_id", ("asset_cert:", "asset_proto:"))
+    caps_by_id = _index_unique(inventory["capabilities"], "capability_id", ("capability:",))
+    obs_by_id = _index_unique(inventory["observations"], "observation_id", ("observation:",))
+    fnds_by_id = _index_unique(inventory["findings"], "finding_id", ("finding:",))
+    _index_unique(inventory["relationships"], "relationship_id", ("relationship:",))
 
     for obs in inventory["observations"]:
-        if obs["source_id"] not in source_ids:
+        if obs["source_id"] not in sources_by_id:
             raise DiscoveryError("Referential integrity error: missing observation source_id.")
 
     for fnd in inventory["findings"]:
-        if fnd["observation_id"] not in obs_ids:
+        if fnd["observation_id"] not in obs_by_id:
             raise DiscoveryError("Referential integrity error: missing finding observation_id.")
         ttype = fnd.get("target_type")
         tid = fnd.get("target_id")
-        if ttype == "asset" and tid not in asset_ids:
+        if ttype == "asset" and tid not in assets_by_id:
             raise DiscoveryError("Referential integrity error: finding target asset missing.")
-        elif ttype == "capability" and tid not in cap_ids:
+        elif ttype == "capability" and tid not in caps_by_id:
             raise DiscoveryError("Referential integrity error: finding target capability missing.")
-        elif ttype == "observation" and tid not in obs_ids:
+        elif ttype == "observation" and tid not in obs_by_id:
             raise DiscoveryError("Referential integrity error: finding target observation missing.")
         elif ttype not in {"asset", "capability", "observation"}:
             raise DiscoveryError("Referential integrity error: invalid finding target_type.")
 
     for rel in inventory["relationships"]:
-        if rel["observation_id"] not in obs_ids:
+        obs_id = rel["observation_id"]
+        if obs_id not in obs_by_id:
             raise DiscoveryError("Referential integrity error: missing relationship observation_id.")
+        obs = obs_by_id[obs_id]
         relation = rel["relation"]
         fid, tid = rel["from_id"], rel["to_id"]
+
         if relation == "observed_by":
-            ok = fid in obs_ids and tid in source_ids
-        elif relation in {"presents_certificate", "negotiates_protocol"}:
-            ok = fid in source_ids and tid in asset_ids
+            ok = fid == obs_id and tid == obs["source_id"]
+        elif relation == "presents_certificate":
+            ok = (
+                fid == obs["source_id"]
+                and tid in assets_by_id
+                and assets_by_id[tid].get("asset_type") == "certificate"
+            )
+        elif relation == "negotiates_protocol":
+            ok = (
+                fid == obs["source_id"]
+                and tid in assets_by_id
+                and assets_by_id[tid].get("asset_type") == "protocol"
+            )
         elif relation in {"advertises_capability", "negotiates_capability", "advertises_protocol_signal"}:
-            ok = fid in source_ids and tid in cap_ids
+            ok = fid == obs["source_id"] and tid in caps_by_id
         elif relation == "applies_to":
-            ok = fid in fnd_ids and tid in (asset_ids | cap_ids | obs_ids)
+            if fid not in fnds_by_id:
+                ok = False
+            else:
+                fnd = fnds_by_id[fid]
+                ok = fnd["observation_id"] == obs_id and (
+                    tid == fnd["target_id"] or tid in caps_by_id
+                )
         else:
             ok = False
+
         if not ok:
-            raise DiscoveryError("Referential integrity error: invalid relationship edge or type.")
+            raise DiscoveryError("Referential integrity error: relationship provenance mismatch.")
+
+
+def _allow_value(value: Any, allowed: frozenset[str], fallback: str | None) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str) and value in allowed:
+        return value
+    return fallback
+
+
+def _safe_iso(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        datetime.fromisoformat(value)
+        return value
+    except ValueError:
+        return None
 
 
 def _is_recognised_public_algorithm(name: str, protocol: str | None) -> bool:
     if protocol == "SSH":
         return name in _RECOGNISED_SSH_ALGORITHMS
     if protocol == "TLS":
-        return bool(_SAFE_TLS_CIPHER_RE.fullmatch(name))
+        return name in _RECOGNISED_TLS_CIPHERS
     return False
 
 
 def export_inventory(inventory: dict[str, Any], profile: str = "local") -> dict[str, Any]:
-    """Export inventory under 'local' or strict allowlisted 'shareable' profile.
+    """Export inventory under 'local' or strict value-allowlisted 'shareable' profile.
 
     Never mutates the original inventory. Under 'shareable', builds brand-new
-    allowlisted records with fresh random export-local IDs across ALL SIX
-    collections (including capabilities). Unknown/vendor algorithm names are
-    replaced with random export-local pseudonyms, free text/URLs/banners/IPs/
-    hostnames/fingerprints/declared_scope are dropped, and the mapping is never
-    exported.
+    records with explicit field AND value allowlists, fresh random export-local
+    IDs across ALL SIX collections, and pseudonymised unknown algorithm names.
     """
     if profile not in {"local", "shareable"}:
         raise DiscoveryError("Unsupported export profile.")
@@ -1325,32 +1520,36 @@ def export_inventory(inventory: dict[str, Any], profile: str = "local") -> dict[
             unknown_algo_map[name] = f"unknown-alg-{secrets.token_hex(8)}"
         return unknown_algo_map[name], True
 
-    # 1. Sources (allowlisted)
+    # 1. Sources (field + value allowlisted)
     out_sources: list[dict[str, Any]] = []
     for src in inventory["sources"]:
+        port = src.get("port")
+        safe_port = port if (isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535) else None
         out_sources.append({
             "source_id": rand_id(src["source_id"], "source"),
-            "source_type": src["source_type"],
+            "source_type": _allow_value(src.get("source_type"), _VALID_SOURCE_TYPES, "unknown_legacy_error"),
             "host": None,
-            "port": src.get("port"),
+            "port": safe_port,
             "source_label": None,
             "redacted": True,
         })
 
-    # 2. Assets (allowlisted)
+    # 2. Assets (field + value allowlisted)
     out_assets: list[dict[str, Any]] = []
     for asset in inventory["assets"]:
         if asset["asset_type"] == "certificate":
+            bits = asset.get("public_key_bits")
+            safe_bits = bits if (isinstance(bits, int) and not isinstance(bits, bool) and 1 <= bits <= MAX_KEY_BITS) else None
             out_assets.append({
                 "asset_id": rand_id(asset["asset_id"], "asset_cert"),
                 "asset_type": "certificate",
                 "fingerprint_sha256": None,
-                "not_before": asset.get("not_before"),
-                "not_after": asset.get("not_after"),
-                "public_key_family": asset.get("public_key_family"),
-                "public_key_bits": asset.get("public_key_bits"),
-                "signature_algorithm_oid": asset.get("signature_algorithm_oid"),
-                "signature_hash": asset.get("signature_hash"),
+                "not_before": _safe_iso(asset.get("not_before")),
+                "not_after": _safe_iso(asset.get("not_after")),
+                "public_key_family": _allow_value(asset.get("public_key_family"), _VALID_PUBLIC_KEY_FAMILIES, "other_redacted"),
+                "public_key_bits": safe_bits,
+                "signature_algorithm_oid": _allow_value(asset.get("signature_algorithm_oid"), _VALID_SIGNATURE_OIDS, None),
+                "signature_hash": _allow_value(asset.get("signature_hash"), _VALID_SIGNATURE_HASHES, None),
                 "redacted": True,
             })
         else:
@@ -1368,101 +1567,105 @@ def export_inventory(inventory: dict[str, Any], profile: str = "local") -> dict[
                 "redacted": True,
             })
 
-    # 3. Capabilities (allowlisted; fresh random IDs + unknown names pseudonymised)
+    # 3. Capabilities (field + value allowlisted; unknown names pseudonymised)
     out_caps: list[dict[str, Any]] = []
     for cap in inventory["capabilities"]:
         proto = cap.get("protocol")
         safe_name, is_pseudonym = safe_algo_name(cap["name"], proto)
-        cls = cap.get("classification")
-        safe_cls = cls if cls in _VALID_CLASSIFICATIONS else "unknown"
         out_caps.append({
             "capability_id": rand_id(cap["capability_id"], "capability"),
-            "kind": cap.get("kind"),
+            "kind": _allow_value(cap.get("kind"), _VALID_CAP_KINDS, "algorithm"),
             "name": safe_name,
             "name_redacted": is_pseudonym,
             "protocol": proto if proto in {"TLS", "SSH"} else "other_redacted",
-            "role": cap.get("role"),
-            "direction": cap.get("direction"),
-            "capability_state": cap.get("capability_state"),
-            "verification_status": cap.get("verification_status"),
-            "classification": safe_cls,
-            "pqc_classification": cap.get("pqc_classification"),
-            "rules_version": cap.get("rules_version"),
+            "role": _allow_value(cap.get("role"), _VALID_CAP_ROLES, "other_redacted"),
+            "direction": _allow_value(cap.get("direction"), _VALID_DIRECTIONS, "unknown"),
+            "capability_state": _allow_value(cap.get("capability_state"), _VALID_CAP_STATES, "unknown"),
+            "verification_status": _allow_value(cap.get("verification_status"), _VALID_VERIFICATION_STATUSES, "unknown"),
+            "classification": _allow_value(cap.get("classification"), _VALID_CLASSIFICATIONS, "unknown"),
+            "pqc_classification": _allow_value(cap.get("pqc_classification"), _VALID_PQC_SIGNALS, "unknown"),
+            "rules_version": _allow_value(cap.get("rules_version"), _VALID_RULES_VERSIONS, None),
             "redacted": True,
         })
 
-    # 4. Observations (allowlisted; no IPs, banners, free-text limitations, or evidence dicts)
+    # 4. Observations (field + value allowlisted)
     out_obs: list[dict[str, Any]] = []
     for obs in inventory["observations"]:
+        st = obs.get("status")
+        safe_status = st if st in {"observed", "partial", "error"} else "error"
         out_obs.append({
             "observation_id": rand_id(obs["observation_id"], "observation"),
             "source_id": id_map[obs["source_id"]],
-            "collector": obs.get("collector"),
-            "originating_collector": obs.get("originating_collector"),
-            "ingestion_method": obs.get("ingestion_method"),
-            "observed_at": obs.get("observed_at"),
-            "status": obs.get("status"),
-            "observation_completeness": obs.get("observation_completeness"),
+            "collector": _allow_value(obs.get("collector"), _VALID_COLLECTORS, "unknown_legacy_error"),
+            "originating_collector": _allow_value(obs.get("originating_collector"), _VALID_ORIGINATING_COLLECTORS, "legacy_cli_error"),
+            "ingestion_method": _allow_value(obs.get("ingestion_method"), _VALID_INGESTION_METHODS, "offline_json_file"),
+            "observed_at": _safe_iso(obs.get("observed_at")),
+            "status": safe_status,
+            "observation_completeness": _allow_value(obs.get("observation_completeness"), _VALID_COMPLETENESS, "incomplete"),
             "independently_verified": bool(obs.get("independently_verified", False)),
             "authenticated": bool(obs.get("authenticated", False)),
-            "reported_peer_validation": obs.get("reported_peer_validation"),
+            "reported_peer_validation": _allow_value(obs.get("reported_peer_validation"), _VALID_REPORTED_PEER_VALIDATION, "other_redacted"),
             "reported_server_identity_verified": bool(obs.get("reported_server_identity_verified", False)),
             "reported_client_authenticated": bool(obs.get("reported_client_authenticated", False)),
-            "verification_status": obs.get("verification_status"),
-            "verification_context": obs.get("verification_context"),
-            "confidence": obs.get("confidence"),
-            "pqc_public_key_signal": obs.get("pqc_public_key_signal"),
-            "rules_version": obs.get("rules_version"),
-            "source_schema_version": obs.get("source_schema_version"),
+            "verification_status": _allow_value(obs.get("verification_status"), _VALID_VERIFICATION_STATUSES, "unknown"),
+            "verification_context": _allow_value(obs.get("verification_context"), _VALID_VERIFICATION_CONTEXTS, "imported_collector_claim"),
+            "confidence": _allow_value(obs.get("confidence"), _VALID_CONFIDENCES, "unknown"),
+            "pqc_public_key_signal": _allow_value(obs.get("pqc_public_key_signal"), _VALID_PQC_SIGNALS, "unknown"),
+            "rules_version": _allow_value(obs.get("rules_version"), _VALID_RULES_VERSIONS, None),
+            "source_schema_version": _allow_value(obs.get("source_schema_version"), SUPPORTED_INPUT_SCHEMAS, None),
             "limitations_count": len(obs.get("limitations") or []),
             "redacted": True,
         })
 
-    # 5. Findings (allowlisted; no arbitrary free text, URLs, or internal references)
+    # 5. Findings (field + value allowlisted)
     out_findings: list[dict[str, Any]] = []
     for fnd in inventory["findings"]:
-        rid = fnd.get("rule_id")
-        cat = fnd.get("category")
-        rb = fnd.get("reference_basis")
-        sev = fnd.get("severity")
-        conf = fnd.get("confidence")
+        mm = [x for x in (fnd.get("missing_metadata") or []) if x in {"rules_version", "reference_basis", "reference"}]
         out_findings.append({
             "finding_id": rand_id(fnd["finding_id"], "finding"),
             "observation_id": id_map[fnd["observation_id"]],
-            "target_type": fnd.get("target_type"),
+            "target_type": fnd.get("target_type") if fnd.get("target_type") in {"asset", "capability", "observation"} else "observation",
             "target_id": id_map[fnd["target_id"]],
-            "rule_id": rid if rid in _VALID_RULE_IDS else "redacted_custom_rule",
-            "rules_version": fnd.get("rules_version"),
-            "category": cat if cat in _VALID_CATEGORIES else None,
-            "reference_basis": rb if rb in _VALID_REFERENCE_BASES else None,
-            "severity": sev if sev in _VALID_SEVERITIES else "info",
-            "confidence": conf if conf in _VALID_CONFIDENCES else "unknown",
-            "verification_status": fnd.get("verification_status"),
-            "missing_metadata": list(fnd.get("missing_metadata") or []),
+            "rule_id": _allow_value(fnd.get("rule_id"), _VALID_RULE_IDS, "redacted_custom_rule"),
+            "rules_version": _allow_value(fnd.get("rules_version"), _VALID_RULES_VERSIONS, None),
+            "category": _allow_value(fnd.get("category"), _VALID_CATEGORIES, None),
+            "reference_basis": _allow_value(fnd.get("reference_basis"), _VALID_REFERENCE_BASES, None),
+            "severity": _allow_value(fnd.get("severity"), _VALID_SEVERITIES, "info"),
+            "confidence": _allow_value(fnd.get("confidence"), _VALID_CONFIDENCES, "unknown"),
+            "verification_status": _allow_value(fnd.get("verification_status"), _VALID_VERIFICATION_STATUSES, "unknown"),
+            "missing_metadata": mm,
             "detail": None,
             "evidence": None,
             "reference": None,
             "redacted": True,
         })
 
-    # 6. Relationships (allowlisted; every reference rewritten)
+    # 6. Relationships (field + value allowlisted)
     out_rels: list[dict[str, Any]] = []
     for rel in inventory["relationships"]:
-        safe_ctx: dict[str, Any] | None = None
+        safe_ctx: dict[str, Any] = {}
         if isinstance(rel.get("context"), dict):
             ctx = rel["context"]
-            safe_ctx = {
-                k: ctx[k]
-                for k in (
-                    "usage_role",
-                    "verification_status",
-                    "verification_context",
-                    "reported_server_identity_verified",
-                    "reported_client_authenticated",
-                    "pqc_public_key_signal",
+            if "usage_role" in ctx:
+                val = _allow_value(ctx["usage_role"], _VALID_USAGE_ROLES, None)
+                if val is not None:
+                    safe_ctx["usage_role"] = val
+            if "verification_status" in ctx:
+                safe_ctx["verification_status"] = _allow_value(
+                    ctx["verification_status"], _VALID_VERIFICATION_STATUSES, "unknown"
                 )
-                if k in ctx
-            }
+            if "verification_context" in ctx:
+                safe_ctx["verification_context"] = _allow_value(
+                    ctx["verification_context"], _VALID_VERIFICATION_CONTEXTS, "imported_collector_claim"
+                )
+            if "reported_server_identity_verified" in ctx:
+                safe_ctx["reported_server_identity_verified"] = bool(ctx["reported_server_identity_verified"])
+            if "reported_client_authenticated" in ctx:
+                safe_ctx["reported_client_authenticated"] = bool(ctx["reported_client_authenticated"])
+            if "pqc_public_key_signal" in ctx:
+                safe_ctx["pqc_public_key_signal"] = _allow_value(
+                    ctx["pqc_public_key_signal"], _VALID_PQC_SIGNALS, "unknown"
+                )
         rec: dict[str, Any] = {
             "relationship_id": rand_id(rel["relationship_id"], "relationship"),
             "from_id": id_map[rel["from_id"]],
@@ -1478,13 +1681,19 @@ def export_inventory(inventory: dict[str, Any], profile: str = "local") -> dict[
     cov = inventory["coverage_summary"]
     out_cov = {
         "declared_scope": None,
-        "observations_by_status": dict(cov["observations_by_status"]),
+        "observations_by_status": {
+            k: v for k, v in cov["observations_by_status"].items() if k in {"observed", "partial", "error"}
+        },
         "sources_assessed": cov["sources_assessed"],
         "partial_observations": cov["partial_observations"],
         "failed_observations": cov["failed_observations"],
         "known_limitations": [],
         "known_limitations_count": len(cov.get("known_limitations") or []),
-        "scope_completion_status": cov["scope_completion_status"],
+        "scope_completion_status": _allow_value(
+            cov.get("scope_completion_status"),
+            frozenset({"not_declared", "incomplete", "all_supplied_records_observed"}),
+            "incomplete",
+        ),
         "organisation_inventory_complete": False,
         "security_conclusion": "not_assessed_no_findings_does_not_imply_security_or_compliance",
     }
@@ -1492,11 +1701,11 @@ def export_inventory(inventory: dict[str, Any], profile: str = "local") -> dict[
     result = {
         "schema_version": INVENTORY_SCHEMA_VERSION,
         "tool_version": __version__,
-        "generated_at": inventory.get("generated_at"),
+        "generated_at": _safe_iso(inventory.get("generated_at")),
         "redaction_profile": "shareable",
         "cbom_compliance_status": "not_validated",
         "privacy_notice": (
-            "Shareable export uses an explicit allowlisted schema with random, "
+            "Shareable export uses explicit field and value allowlists with random, "
             "export-specific pseudonyms across all six collections and omits "
             "hostnames, IPs, banners, fingerprints, free text, and internal "
             "references. Output remains potentially sensitive and is NOT "
