@@ -33,9 +33,9 @@ Run authorised TLS, extended TLS, SSH and certificate checks, then merge the JSO
 
 ### What to review
 
-- certificate expiry, issuer, subject/SAN coverage, signature algorithm and public-key type/size;
+- certificate expiry, signature algorithm and public-key type/size (certificate issuer, subject and SAN details are intentionally excluded from current collector output, so review those separately from an approved source if needed);
 - TLS versions and cipher suites actually observed;
-- SSH advertised key-exchange, host-key, encryption and MAC algorithms;
+- SSH advertised key-exchange, host-key, encryption and MAC algorithms (advertised host-key algorithms only; actual host keys are not verified);
 - inconsistent configurations between similar services;
 - certificates or endpoints with no clear owner;
 - classical RSA, ECDSA and Ed25519 exposure that needs post-quantum migration planning;
@@ -61,8 +61,8 @@ Inventory the company's most important customer portals, VPN or identity endpoin
 
 ### What to review
 
-- where RSA, ECDSA or Ed25519 certificates and SSH host keys are used;
-- whether TLS key establishment is classical-only or already hybrid/post-quantum capable;
+- where RSA, ECDSA or Ed25519 certificates are used, and which SSH host-key algorithms are advertised (SSH reports advertised host-key algorithms only; actual host keys are not verified);
+- TLS versions and cipher suites observed, noting that TLS alpha.2 cannot yet determine whether negotiated key establishment is classical or post-quantum, so that determination must come from another approved source for now;
 - certificate lifetimes and renewal automation;
 - services with unknown ownership or no migration owner;
 - differences between production, staging and vendor-hosted environments.
@@ -84,11 +84,11 @@ Inspect approved public certificate files and, on Linux/macOS, an explicitly sel
 ### What to review
 
 - expiry dates and renewal windows;
-- issuer and signature algorithm;
+- signature algorithm (certificate issuer, subject and SAN details are intentionally excluded from current collector output);
 - key type and size;
-- SANs that no longer match the service;
+- certificates that no longer match the service on the evidence collected, noting that SAN details are intentionally excluded from current collector output and must be checked separately from an approved source if needed;
 - duplicate, orphaned or unexpected certificates;
-- mismatch between the certificate on disk and the certificate actually served by TLS.
+- mismatch between the certificate on disk and the certificate actually served by TLS on collected expiry, key and signature evidence.
 
 ### Decision it supports
 
@@ -149,7 +149,7 @@ Capture an authorised baseline before the change and repeat the same checks afte
 
 ### What to review
 
-- certificate issuer, expiry, key and signature changes;
+- certificate expiry, key and signature changes (certificate issuer, subject and SAN details are intentionally excluded from current collector output, so issuer changes are not shown);
 - TLS version/cipher changes;
 - SSH advertised algorithm changes;
 - unexpected differences between nodes or regions.
@@ -190,8 +190,9 @@ Create the reports directory yourself first and store outputs in an approved, ac
 
 - It does not scan source-code repositories or application crypto libraries.
 - It does not inspect private keys, HSMs/KMS, databases or data-at-rest encryption.
-- TLS discovery observes selected endpoints and does not enumerate every protocol, cipher, chain or key-establishment option.
-- SSH Stage 1 reports advertised algorithms only, without authentication or host-key verification.
+- Certificate issuer, subject and SAN details are intentionally excluded from current collector output.
+- TLS discovery observes selected endpoints and does not enumerate every protocol, cipher, chain or key-establishment option. TLS alpha.2 cannot yet determine whether negotiated key establishment is classical or post-quantum.
+- SSH Stage 1 reports advertised algorithms only, without authentication or host-key verification. SSH reports advertised host-key algorithms only; actual host keys are not verified.
 - Imported JSON remains an imported claim, not independently verified evidence.
 - Results do not certify security, compliance or quantum readiness.
 
